@@ -10,6 +10,8 @@
 | المتغير | الاستخدام |
 | --- | --- |
 | `DATABASE_URL` | عنوان اتصال PostgreSQL الخاص بالخادم |
+| `DATABASE_SSL` | اضبطه على `true` إذا كان مزود PostgreSQL يتطلب TLS |
+| `DATABASE_SSL_CA_PATH` | مسار شهادة CA بصيغة PEM للتحقق من شهادة خادم قاعدة البيانات؛ عند ضبطه يُفعّل TLS والتحقق الصارم تلقائياً |
 | `CENTRAL_STORAGE_ENABLED` | القيمة `true` لتفعيل الدخول والتخزين المركزي |
 | `APP_USERNAME` | اسم حساب التطبيق |
 | `APP_PASSWORD` | كلمة مرور المسؤول الأولي، 6 محارف على الأقل؛ يُسمح بكلمة مرور من 6 أرقام |
@@ -30,6 +32,8 @@ node -e "console.log(require('node:crypto').randomBytes(48).toString('base64url'
 ```powershell
 pnpm --dir lib/db run push
 ```
+
+إذا كان الاتصال بـ Supabase يتطلب شهادة CA، نزّل الشهادة من إعدادات قاعدة البيانات لدى Supabase، واحفظها خارج المستودع، ثم اضبط `DATABASE_SSL_CA_PATH` على مسار ملف PEM في بيئة API. يتحقق التطبيق من الشهادة ولا يعطّل التحقق منها. أعد تشغيل API بعد تعديل الإعدادات.
 
 ثم فعّل RLS على جداول المخطط `public` لمنع الوصول المباشر عبر أدوار Supabase العامة:
 

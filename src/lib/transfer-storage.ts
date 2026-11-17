@@ -21,6 +21,7 @@ type TransferManifest = {
   version: 1
   chunks: string[]
   imports: TransferImport[]
+  categories?: string[]
 }
 
 export type TransferDataLoadResult = {
@@ -112,6 +113,9 @@ function isTransferData(value: unknown): value is TransferData {
     && typeof value === "object"
     && Array.isArray((value as TransferData).records)
     && Array.isArray((value as TransferData).imports)
+    && ((value as TransferData).categories === undefined
+      || (Array.isArray((value as TransferData).categories)
+        && ((value as TransferData).categories?.every(category => typeof category === "string") ?? false)))
 }
 
 function isTransferManifest(value: unknown): value is TransferManifest {
@@ -121,6 +125,8 @@ function isTransferManifest(value: unknown): value is TransferManifest {
     && Array.isArray((value as TransferManifest).chunks)
     && (value as TransferManifest).chunks.every(key => typeof key === "string")
     && Array.isArray((value as TransferManifest).imports)
+    && ((value as TransferManifest).categories === undefined
+      || ((value as TransferManifest).categories?.every(category => typeof category === "string") ?? false))
 }
 
 function sliceIntoChunks(records: TransferRecord[]) {
@@ -169,7 +175,13 @@ export async function loadTransferData(
         })
       }
     }
-    return { data: { records, imports: storedManifest.imports } }
+    return {
+      data: {
+        records,
+        imports: storedManifest.imports,
+        categories: storedManifest.categories ?? [],
+      },
+    }
   }
 
   if (!centralStorageEnabled) {
@@ -196,6 +208,7 @@ async function migrateLegacyData(storageKey: string, legacyData: TransferData) {
     version: 1,
     chunks: await writeRecordChunks(legacyData.records),
     imports: legacyData.imports,
+    categories: legacyData.categories ?? [],
   }
   await writeValue(manifestKey(storageKey), manifest)
   let warning: string | undefined
@@ -229,6 +242,7 @@ export async function appendTransferData(
       version: 1,
       chunks: legacyChunks,
       imports: existingData.imports,
+      categories: existingData.categories ?? [],
     }
   }
 
@@ -237,6 +251,7 @@ export async function appendTransferData(
     version: 1,
     chunks: [...manifest.chunks, ...appendedChunks],
     imports: [imported, ...manifest.imports],
+    categories: manifest.categories ?? existingData.categories ?? [],
   }
   await writeValue(indexKey, nextManifest)
 
@@ -255,6 +270,7 @@ export async function appendTransferData(
     data: {
       records: [...existingData.records, ...newRecords],
       imports: nextManifest.imports,
+      categories: nextManifest.categories,
     },
     cleanupWarning,
   }
@@ -300,6 +316,7 @@ export async function replaceTransferData(
     version: 1,
     chunks: nextChunkKeys,
     imports: nextData.imports,
+    categories: nextData.categories ?? [],
   }
   await writeValue(indexKey, nextManifest)
 

@@ -242,6 +242,37 @@ router.put("/attendance/admin/staff", requireSession, async (request: Authentica
   }
 });
 
+router.get("/attendance/admin/records/employees", requireSession, async (request: AuthenticatedRequest, response: Response) => {
+  const ownerId = request.appUser!.id;
+  const prefix = `attendance:records:${ownerId}:`;
+  try {
+    const pool = await getDataStore();
+    const { rows } = await pool.query<{ value: unknown }>(
+      "SELECT value FROM app_data WHERE owner = $1 AND left(key, length($2)) = $2",
+      [ownerId, prefix],
+    );
+    const employees = new Map<string, { id: string; employeeNumber: string; name: string }>();
+    for (const row of rows) {
+      if (!Array.isArray(row.value)) continue;
+      for (const record of row.value) {
+        if (!isRecord(record)
+          || typeof record.employeeId !== "string"
+          || typeof record.employeeNumber !== "string"
+          || typeof record.employeeName !== "string") continue;
+        employees.set(record.employeeId, {
+          id: record.employeeId,
+          employeeNumber: record.employeeNumber,
+          name: record.employeeName,
+        });
+      }
+    }
+    response.json({ employees: [...employees.values()] });
+  } catch (error) {
+    logger.error({ err: error }, "Attendance employee record list read failed");
+    response.status(503).json({ error: "تعذر تحميل قائمة موظفي سجل الحضور." });
+  }
+});
+
 router.get("/attendance/admin/records", requireSession, async (request: AuthenticatedRequest, response: Response) => {
   const from = request.query.from;
   const to = request.query.to;
@@ -280,6 +311,55 @@ router.get("/attendance/admin/records", requireSession, async (request: Authenti
   } catch (error) {
     logger.error({ err: error }, "Attendance report read failed");
     response.status(503).json({ error: "تعذر تحميل تقرير الحضور." });
+  }
+});
+
+router.delete("/attendance/admin/records", requireSession, async (request: AuthenticatedRequest, response: Response) => {
+  const employeeId = request.body?.employeeId;
+  if ((employeeId !== undefined && (typeof employeeId !== "string" || employeeId.length < 1 || employeeId.length > 128))
+    || request.body?.confirmation !== "DELETE_ATTENDANCE_RECORDS") {
+    response.status(400).json({ error: "طلب حذف سجل الحضور غير صالح أو لم يتم تأكيده." });
+    return;
+  }
+  const ownerId = request.appUser!.id;
+  const prefix = `attendance:records:${ownerId}:`;
+  try {
+    const pool = await getDataStore();
+    const client = await pool.connect();
+    let deletedCount = 0;
+    try {
+      await client.query("BEGIN");
+      const { rows } = await client.query<{ key: string; value: unknown }>(
+        "SELECT key, value FROM app_data WHERE owner = $1 AND left(key, length($2)) = $2 ORDER BY key FOR UPDATE",
+        [ownerId, prefix],
+      );
+      for (const row of rows) {
+        const records = Array.isArray(row.value) ? row.value : [];
+        const remaining = employeeId === undefined
+          ? []
+          : records.filter(record => !isRecord(record) || record.employeeId !== employeeId);
+        deletedCount += records.length - remaining.length;
+        if (remaining.length === records.length) continue;
+        if (remaining.length) {
+          await client.query(
+            "UPDATE app_data SET value = $1::jsonb, updated_at = NOW() WHERE owner = $2 AND key = $3",
+            [JSON.stringify(remaining), ownerId, row.key],
+          );
+        } else {
+          await client.query("DELETE FROM app_data WHERE owner = $1 AND key = $2", [ownerId, row.key]);
+        }
+      }
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK").catch(rollbackError => logger.error({ err: rollbackError }, "Attendance reset rollback failed"));
+      throw error;
+    } finally {
+      client.release();
+    }
+    response.json({ deletedCount });
+  } catch (error) {
+    logger.error({ err: error }, "Attendance record reset failed");
+    response.status(503).json({ error: "تعذر حذف سجل الحضور. لم يتم اعتماد العملية." });
   }
 });
 

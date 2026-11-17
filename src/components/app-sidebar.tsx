@@ -1,8 +1,9 @@
 "use client"
 
-import { User, Settings, Scale, LogOut, ChevronLeft, Sparkles, Link2, BarChart3, FileSpreadsheet, Split, CalendarRange, ListChecks, Home, BookOpen, ScanText, FolderOpen, UserCog, WalletCards, StickyNote, Upload, ChartNoAxesCombined, Fuel, Banknote, ArrowLeftRight, ReceiptText, CalendarCheck } from "lucide-react"
+import { User, Settings, Scale, LogOut, ChevronLeft, ChevronDown, Sparkles, Link2, BarChart3, FileSpreadsheet, Split, CalendarRange, ListChecks, Home, BookOpen, ScanText, FolderOpen, UserCog, WalletCards, StickyNote, Upload, ChartNoAxesCombined, Fuel, Banknote, ArrowLeftRight, ReceiptText, CalendarCheck, Users, Truck, BookOpenCheck, Archive, BriefcaseBusiness, ClipboardList, Landmark, Wrench } from "lucide-react"
+import { useEffect, useState } from "react"
 
-export type ViewId = "home" | "fuel" | "payroll" | "attendance" | "transfers" | "cashbox" | "salesInvoice" | "customerBalances" | "customerNotes" | "documentStudio" | "recon" | "assistant" | "manual" | "report" | "weeklyReport" | "splitTool" | "batchCutoff" | "clearing" | "processor" | "guide" | "files" | "ingestion" | "adminUsers" | "profile" | "settings"
+export type ViewId = "home" | "fuel" | "payroll" | "attendance" | "transfers" | "cashbox" | "salesInvoice" | "productTemplate" | "customers" | "suppliers" | "accounts" | "customerBalances" | "customerNotes" | "documentStudio" | "recon" | "assistant" | "manual" | "report" | "weeklyReport" | "splitTool" | "batchCutoff" | "clearing" | "processor" | "guide" | "files" | "ingestion" | "adminUsers" | "profile" | "settings"
 
 export function AppSidebar({
   active,
@@ -23,33 +24,50 @@ export function AppSidebar({
   collapsed: boolean
   onToggleCollapse: () => void
 }) {
-  const navItems: { id: ViewId; label: string; icon: typeof User }[] = [
-    { id: "home", label: "الصفحة الرئيسية", icon: Home },
-    { id: "fuel", label: "منصة المحروقات", icon: Fuel },
-    { id: "payroll", label: "كشف رواتب الموظفين", icon: Banknote },
-    ...(centralStorage ? [{ id: "attendance" as const, label: "الحضور والانصراف", icon: CalendarCheck }] : []),
-    { id: "transfers", label: "منصة الحوالات", icon: ArrowLeftRight },
-    { id: "cashbox", label: "الصندوق المالي", icon: WalletCards },
-    { id: "salesInvoice", label: "منصة الفواتير", icon: ReceiptText },
-    { id: "customerBalances", label: "أرصدة الزبائن", icon: WalletCards },
-    { id: "customerNotes", label: "ملاحظات وتذكيرات", icon: StickyNote },
-    { id: "documentStudio", label: "المستندات الذكية", icon: ScanText },
-    { id: "recon", label: "أدوات التسوية", icon: Scale },
-    { id: "assistant", label: "مساعد المطابقة", icon: Sparkles },
-    { id: "manual", label: "المطابقة اليدوية", icon: Link2 },
-    { id: "report", label: "تقرير الفروقات", icon: BarChart3 },
-    ...(centralStorage ? [{ id: "weeklyReport" as const, label: "التقرير الأسبوعي الشامل", icon: ChartNoAxesCombined }] : []),
-    { id: "splitTool", label: "تسوية حوالات وفواتير متعددة", icon: Split },
-    { id: "batchCutoff", label: "أداة تجميع فترة التعطل", icon: CalendarRange },
-    { id: "clearing", label: "شاشة تسكير السندات", icon: ListChecks },
-    { id: "processor", label: "معالج كشوفات الحسابات", icon: FileSpreadsheet },
-    ...(centralStorage ? [{ id: "files" as const, label: "ملفاتي", icon: FolderOpen }] : []),
-    ...(centralStorage ? [{ id: "ingestion" as const, label: "مركز رفع البيانات", icon: Upload }] : []),
-    ...(centralStorage && isAdmin ? [{ id: "adminUsers" as const, label: "إدارة المستخدمين", icon: UserCog }] : []),
-    { id: "guide", label: "دليل المستخدم", icon: BookOpen },
-    { id: "profile", label: "الملف الشخصي", icon: User },
-    { id: "settings", label: "الإعدادات", icon: Settings },
+  type NavItem = { id: ViewId; label: string; icon: typeof User }
+  const sections: Array<{ id: string; title: string; icon: typeof User; items: NavItem[] }> = [
+    { id: "customers", title: "الزبائن", icon: Users, items: [
+      { id: "customers", label: "دليل الزبائن", icon: Users },
+      { id: "customerBalances", label: "أرصدة الزبائن", icon: WalletCards },
+    ] },
+    { id: "accounts", title: "الحسابات", icon: Landmark, items: [
+      { id: "cashbox", label: "الصندوق المالي", icon: WalletCards },
+      { id: "accounts", label: "دليل الحسابات", icon: BookOpenCheck },
+      { id: "suppliers", label: "دليل الموردين", icon: Truck },
+      ...(centralStorage ? [{ id: "weeklyReport" as const, label: "التقرير الشامل", icon: ChartNoAxesCombined }] : []),
+    ] },
+    ...(centralStorage ? [{ id: "archive", title: "الأرشفة", icon: Archive, items: [
+      { id: "files" as const, label: "ملفاتي — أرشيف الملفات والصور", icon: FolderOpen },
+      { id: "ingestion" as const, label: "مركز رفع البيانات", icon: Upload },
+    ] }] : []),
+    { id: "operations", title: "المحروقات والموظفون", icon: BriefcaseBusiness, items: [
+      { id: "fuel", label: "منصة المحروقات", icon: Fuel },
+      { id: "payroll", label: "كشف الرواتب", icon: Banknote },
+      ...(centralStorage ? [{ id: "attendance" as const, label: "الحضور والانصراف", icon: CalendarCheck }] : []),
+    ] },
+    { id: "sales", title: "الحوالات والفواتير", icon: ReceiptText, items: [
+      { id: "transfers", label: "منصة الحوالات", icon: ArrowLeftRight },
+      { id: "salesInvoice", label: "منصة الفواتير", icon: ReceiptText },
+      { id: "productTemplate", label: "تجهيز ملف المنتجات", icon: FileSpreadsheet },
+    ] },
+    { id: "reconciliation", title: "أدوات تسوية هب", icon: Scale, items: [
+      { id: "recon", label: "مراحل التسوية", icon: Scale },
+      { id: "batchCutoff", label: "أداة تجميع فترة التعطل", icon: CalendarRange },
+      { id: "clearing", label: "شاشة تسكير السندات", icon: ListChecks },
+      { id: "report", label: "تقرير الفروقات", icon: BarChart3 },
+      { id: "manual", label: "المطابقة اليدوية", icon: Link2 },
+      { id: "assistant", label: "مساعد المطابقة", icon: Sparkles },
+      { id: "splitTool", label: "تسوية حوالات وفواتير متعددة", icon: Split },
+    ] },
+    { id: "other", title: "أدوات مساندة", icon: Wrench, items: [
+      { id: "processor", label: "معالج كشوفات الحسابات", icon: FileSpreadsheet },
+      { id: "documentStudio", label: "المستندات الذكية", icon: ScanText },
+      { id: "customerNotes", label: "ملاحظات وتذكيرات", icon: StickyNote },
+    ] },
   ]
+  const activeSection = sections.find(section => section.items.some(item => item.id === active))?.id ?? "customers"
+  const [expandedSection, setExpandedSection] = useState(activeSection)
+  useEffect(() => setExpandedSection(activeSection), [activeSection])
 
   return (
     <aside
@@ -74,24 +92,34 @@ export function AppSidebar({
       </button>
 
       <nav className="flex-1 space-y-1 overflow-y-auto p-3">
-        {navItems.map((item) => {
-          const Icon = item.icon
-          const isActive = active === item.id
-          return (
-            <button
-              key={item.id}
-              onClick={() => onNavigate(item.id)}
-              className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${
-                isActive
-                  ? "bg-sidebar-primary text-sidebar-primary-foreground"
-                  : "text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-primary"
-              }`}
-            >
-              <Icon className="h-4 w-4 shrink-0" />
-              <span>{item.label}</span>
+        <button onClick={() => onNavigate("home")} className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${active === "home" ? "bg-sidebar-primary text-sidebar-primary-foreground" : "text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-primary"}`}>
+          <Home className="h-4 w-4 shrink-0" /><span>الصفحة الرئيسية</span>
+        </button>
+        {sections.map(section => {
+          const SectionIcon = section.icon
+          const expanded = expandedSection === section.id
+          return <section key={section.id} className="pt-1">
+            <button type="button" aria-expanded={expanded} onClick={() => setExpandedSection(current => current === section.id ? "" : section.id)}
+              className={`flex w-full items-center gap-2 rounded-lg px-3 py-2.5 text-sm font-bold transition-colors ${section.id === activeSection ? "text-sidebar-primary" : "text-sidebar-foreground hover:bg-sidebar-accent"}`}>
+              <SectionIcon className="h-4 w-4 shrink-0" /><span className="flex-1 text-right">{section.title}</span><ChevronDown className={`h-4 w-4 transition-transform ${expanded ? "rotate-180" : ""}`} />
             </button>
-          )
+            {expanded && <div className="mr-3 space-y-0.5 border-r border-sidebar-border pr-2">
+              {section.items.map(item => {
+                const Icon = item.icon
+                const isActive = active === item.id
+                return <button key={item.id} type="button" onClick={() => onNavigate(item.id)}
+                  className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-right text-xs font-medium transition-colors ${isActive ? "bg-sidebar-primary text-sidebar-primary-foreground" : "text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-primary"}`}>
+                  <Icon className="h-4 w-4 shrink-0" /><span>{item.label}</span>
+                </button>
+              })}
+            </div>}
+          </section>
         })}
+        <div className="my-2 border-t border-sidebar-border" />
+        {centralStorage && isAdmin && <button onClick={() => onNavigate("adminUsers")} className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium ${active === "adminUsers" ? "bg-sidebar-primary text-sidebar-primary-foreground" : "text-sidebar-foreground hover:bg-sidebar-accent"}`}><UserCog className="h-4 w-4" /><span>إدارة المستخدمين</span></button>}
+        <button onClick={() => onNavigate("guide")} className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium ${active === "guide" ? "bg-sidebar-primary text-sidebar-primary-foreground" : "text-sidebar-foreground hover:bg-sidebar-accent"}`}><BookOpen className="h-4 w-4" /><span>دليل المستخدم</span></button>
+        <button onClick={() => onNavigate("profile")} className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium ${active === "profile" ? "bg-sidebar-primary text-sidebar-primary-foreground" : "text-sidebar-foreground hover:bg-sidebar-accent"}`}><User className="h-4 w-4" /><span>الملف الشخصي</span></button>
+        <button onClick={() => onNavigate("settings")} className={`flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium ${active === "settings" ? "bg-sidebar-primary text-sidebar-primary-foreground" : "text-sidebar-foreground hover:bg-sidebar-accent"}`}><Settings className="h-4 w-4" /><span>الإعدادات</span></button>
       </nav>
 
       <div className="border-t border-sidebar-border p-3">

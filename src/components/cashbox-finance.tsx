@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react"
 import { ArrowDownLeft, ArrowUpRight, Banknote, CalendarDays, Check, Pencil, Plus, Search, Trash2, WalletCards, X } from "lucide-react"
 import { centralStorageEnabled, centralStorageGet, centralStorageSet, verifyUserPassword } from "../lib/central-storage"
+import { cashboxStorageKey, loadAccountingDirectory, nextAvailableNumber, saveAccountingData, type AccountType, type AccountingDirectory, type LedgerAccount, type PartyAccount, type PartyKind } from "../lib/accounting"
 import { useGlobalLoading } from "./global-loading"
 
 type CashBox = {
@@ -23,14 +24,26 @@ type CashEntry = {
   credit: number
   note: string
   createdAt: string
+  counterpartyKind?: PartyKind
+  counterpartyId?: string
+  counterpartyNumber?: string
+  movementId?: string
 }
 
 type CashboxData = { boxes: CashBox[]; entries: CashEntry[] }
 type EntryKind = "debit" | "credit"
 type ProtectedEntryAction = { kind: "edit" | "delete"; entry: CashEntry }
+type CounterpartyOption = { kind: PartyKind; id: string; number: string; name: string; label: string }
 
 const EMPTY_DATA: CashboxData = { boxes: [], entries: [] }
 const INPUT_CLASS = "w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm outline-none transition focus:border-cyan-600 focus:ring-2 focus:ring-cyan-100"
+const ACCOUNT_TYPES: Array<{ value: AccountType; label: string }> = [
+  { value: "asset", label: "أصول" },
+  { value: "liability", label: "التزامات" },
+  { value: "equity", label: "حقوق ملكية" },
+  { value: "income", label: "إيرادات" },
+  { value: "expense", label: "مصروفات" },
+]
 
 function createId() {
   return typeof globalThis.crypto?.randomUUID === "function"
@@ -57,10 +70,97 @@ function boxBalance(box: CashBox, entries: CashEntry[]) {
   ))
 }
 
+function CounterpartyPicker({
+  kind,
+  selectedKey,
+  options,
+  disabled,
+  onKindChange,
+  onSelect,
+  onAdd,
+}: {
+  kind: PartyKind
+  selectedKey: string
+  options: CounterpartyOption[]
+  disabled?: boolean
+  onKindChange: (kind: PartyKind) => void
+  onSelect: (key: string) => void
+  onAdd: () => void
+}) {
+  const [query, setQuery] = useState("")
+  const [open, setOpen] = useState(false)
+  const selected = options.find(option => `${option.kind}|${option.id}` === selectedKey)
+  const matches = options.filter(option => option.kind === kind && (
+    !query.trim()
+    || option.name.toLocaleLowerCase("ar").includes(query.trim().toLocaleLowerCase("ar"))
+    || option.number.toLocaleLowerCase("ar").includes(query.trim().toLocaleLowerCase("ar"))
+  )).slice(0, 30)
+
+  useEffect(() => {
+    if (selected) setQuery(selected.name)
+  }, [selected?.id, selected?.name])
+
+  const changeKind = (next: PartyKind) => {
+    onKindChange(next)
+    onSelect("")
+    setQuery("")
+    setOpen(false)
+  }
+
+  return (
+    <div className="space-y-2">
+      <label className="block text-xs font-semibold text-slate-700">نوع حساب الطرف
+        <select value={kind} onChange={event => changeKind(event.target.value as PartyKind)} className={`${INPUT_CLASS} mt-1.5`} disabled={disabled}>
+          <option value="customer">زبون</option>
+          <option value="supplier">مورد</option>
+          <option value="account">حساب عام</option>
+        </select>
+      </label>
+      <div className="relative">
+        <label className="block text-xs font-semibold text-slate-700">{kind === "customer" ? "اسم الزبون" : kind === "supplier" ? "اسم المورد" : "اسم الحساب"}
+          <span className="relative mt-1.5 block">
+            <Search className="pointer-events-none absolute right-3 top-3 h-4 w-4 text-slate-400" />
+            <input
+              value={query}
+              onChange={event => { setQuery(event.target.value); onSelect(""); setOpen(true) }}
+              onFocus={() => setOpen(true)}
+              onBlur={() => window.setTimeout(() => setOpen(false), 150)}
+              placeholder={kind === "customer" ? "اكتب اسم الزبون للبحث..." : kind === "supplier" ? "اكتب اسم المورد للبحث..." : "اكتب اسم الحساب للبحث..."}
+              className={`${INPUT_CLASS} pr-9`}
+              disabled={disabled}
+              autoComplete="off"
+            />
+          </span>
+        </label>
+        {open && !disabled && (
+          <div className="absolute inset-x-0 top-full z-30 mt-1 max-h-52 overflow-y-auto rounded-xl border border-slate-200 bg-white p-1 shadow-xl">
+            {matches.map(option => (
+              <button
+                type="button"
+                key={`${option.kind}:${option.id}`}
+                onMouseDown={event => event.preventDefault()}
+                onClick={() => { onSelect(`${option.kind}|${option.id}`); setQuery(option.name); setOpen(false) }}
+                className={`block w-full rounded-lg px-3 py-2 text-right text-sm hover:bg-cyan-50 ${selectedKey === `${option.kind}|${option.id}` ? "bg-cyan-50 text-cyan-900" : "text-slate-700"}`}
+              >
+                {option.number} · {option.name}
+              </button>
+            ))}
+            {!matches.length && <p className="px-3 py-3 text-center text-xs text-slate-500">لا توجد نتائج من هذا النوع.</p>}
+          </div>
+        )}
+      </div>
+      <button type="button" onClick={onAdd} disabled={disabled} className="inline-flex items-center gap-1 rounded-lg bg-cyan-50 px-3 py-2 text-xs font-semibold text-cyan-800 hover:bg-cyan-100 disabled:opacity-50">
+        <Plus className="h-3.5 w-3.5" />إضافة {kind === "customer" ? "زبون" : kind === "supplier" ? "مورد" : "حساب"}
+      </button>
+    </div>
+  )
+}
+
 export function CashboxFinance({ username }: { username: string }) {
-  const normalizedUsername = username.normalize("NFKC").trim().toLocaleLowerCase("en-US")
-  const storageKey = `cashbox_finance:${normalizedUsername}`
+  const storageKey = cashboxStorageKey(username)
   const [data, setData] = useState<CashboxData>(EMPTY_DATA)
+  const [accountingDirectory, setAccountingDirectory] = useState<AccountingDirectory | null>(null)
+  const [directoryError, setDirectoryError] = useState("")
   const [loadedKey, setLoadedKey] = useState<string | null>(null)
   const [error, setError] = useState("")
   const [notice, setNotice] = useState("")
@@ -78,7 +178,8 @@ export function CashboxFinance({ username }: { username: string }) {
   const [editBoxBalance, setEditBoxBalance] = useState("")
   const [entryKind, setEntryKind] = useState<EntryKind>("debit")
   const [entryDate, setEntryDate] = useState(localDateValue)
-  const [entryPerson, setEntryPerson] = useState("")
+  const [entryCounterpartyKind, setEntryCounterpartyKind] = useState<PartyKind>("customer")
+  const [entryCounterparty, setEntryCounterparty] = useState("")
   const [entryAmount, setEntryAmount] = useState("")
   const [entryNote, setEntryNote] = useState("")
   const [protectedEntryAction, setProtectedEntryAction] = useState<ProtectedEntryAction | null>(null)
@@ -89,13 +190,20 @@ export function CashboxFinance({ username }: { username: string }) {
   const [editEntryBoxId, setEditEntryBoxId] = useState("")
   const [editEntryKind, setEditEntryKind] = useState<EntryKind>("debit")
   const [editEntryDate, setEditEntryDate] = useState("")
-  const [editEntryPerson, setEditEntryPerson] = useState("")
+  const [editEntryCounterpartyKind, setEditEntryCounterpartyKind] = useState<PartyKind>("customer")
+  const [editEntryCounterparty, setEditEntryCounterparty] = useState("")
   const [editEntryAmount, setEditEntryAmount] = useState("")
   const [editEntryNote, setEditEntryNote] = useState("")
   const [historySearch, setHistorySearch] = useState("")
   const [historyBoxId, setHistoryBoxId] = useState("all")
   const [dateFrom, setDateFrom] = useState("")
   const [dateTo, setDateTo] = useState("")
+  const [newCounterpartyTarget, setNewCounterpartyTarget] = useState<"entry" | "edit">("entry")
+  const [showNewCounterparty, setShowNewCounterparty] = useState(false)
+  const [newCounterpartyName, setNewCounterpartyName] = useState("")
+  const [newCounterpartyNumber, setNewCounterpartyNumber] = useState("")
+  const [newCounterpartyPhone, setNewCounterpartyPhone] = useState("")
+  const [newCounterpartyAccountType, setNewCounterpartyAccountType] = useState<AccountType>("asset")
 
   useGlobalLoading(loadedKey !== storageKey && !error, "جاري تحميل بيانات الصناديق المالية...")
   useGlobalLoading(busy, "جاري حفظ حركة الصندوق...")
@@ -128,6 +236,19 @@ export function CashboxFinance({ username }: { username: string }) {
     return () => { active = false }
   }, [storageKey])
 
+  useEffect(() => {
+    let active = true
+    void loadAccountingDirectory(username).then(directory => {
+      if (active) {
+        setAccountingDirectory(directory)
+        setDirectoryError("")
+      }
+    }).catch(cause => {
+      if (active) setDirectoryError(cause instanceof Error ? cause.message : "تعذر تحميل دليل الزبائن والموردين والحسابات.")
+    })
+    return () => { active = false }
+  }, [username])
+
   const commitData = async (next: CashboxData, successMessage: string) => {
     setBusy(true)
     setError("")
@@ -151,6 +272,17 @@ export function CashboxFinance({ username }: { username: string }) {
   const totalBalance = [...balances.values()].reduce((sum, balance) => sum + balance, 0)
   const totalDebit = data.entries.reduce((sum, entry) => sum + entry.debit, 0)
   const totalCredit = data.entries.reduce((sum, entry) => sum + entry.credit, 0)
+  const counterpartyOptions = useMemo<CounterpartyOption[]>(() => {
+    if (!accountingDirectory) return []
+    return [
+      ...accountingDirectory.customers.map(item => ({ kind: "customer" as const, id: item.id, number: item.number, name: item.name, label: `زبون ${item.number} · ${item.name}` })),
+      ...accountingDirectory.data.suppliers.map(item => ({ kind: "supplier" as const, id: item.id, number: item.number, name: item.name, label: `مورد ${item.number} · ${item.name}` })),
+      ...accountingDirectory.data.accounts.map(item => ({ kind: "account" as const, id: item.id, number: item.number, name: item.name, label: `حساب ${item.number} · ${item.name}` })),
+    ]
+  }, [accountingDirectory])
+  const selectedCounterparty = counterpartyOptions.find(item => `${item.kind}|${item.id}` === entryCounterparty)
+  const editCounterparty = counterpartyOptions.find(item => `${item.kind}|${item.id}` === editEntryCounterparty)
+  const newCounterpartyKind = newCounterpartyTarget === "entry" ? entryCounterpartyKind : editEntryCounterpartyKind
   const matchingBoxes = data.boxes.filter(box => {
     const query = boxSearch.trim().toLocaleLowerCase("ar")
     return !query || box.number.toLocaleLowerCase("ar").includes(query) || box.name.toLocaleLowerCase("ar").includes(query)
@@ -166,6 +298,85 @@ export function CashboxFinance({ username }: { username: string }) {
     })
     .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt)),
   [data.boxes, data.entries, dateFrom, dateTo, historyBoxId, historySearch])
+
+  const beginNewCounterparty = (target: "entry" | "edit", kind: PartyKind) => {
+    if (!accountingDirectory) return
+    const numbers = kind === "customer"
+      ? accountingDirectory.customers.map(item => item.number)
+      : kind === "supplier"
+        ? accountingDirectory.data.suppliers.map(item => item.number)
+        : accountingDirectory.data.accounts.map(item => item.number)
+    setNewCounterpartyTarget(target)
+    setNewCounterpartyName("")
+    setNewCounterpartyPhone("")
+    setNewCounterpartyAccountType("asset")
+    setNewCounterpartyNumber(nextAvailableNumber(numbers, "1") ?? "")
+    setError("")
+    setShowNewCounterparty(true)
+  }
+
+  const createCounterparty = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!accountingDirectory) return
+    const kind = newCounterpartyTarget === "entry" ? entryCounterpartyKind : editEntryCounterpartyKind
+    const number = newCounterpartyNumber.trim()
+    const name = newCounterpartyName.trim()
+    const numbers = kind === "customer"
+      ? accountingDirectory.customers.map(item => item.number)
+      : kind === "supplier"
+        ? accountingDirectory.data.suppliers.map(item => item.number)
+        : accountingDirectory.data.accounts.map(item => item.number)
+    if (!/^\d+$/.test(number) || Number(number) < 1 || !name) {
+      setError("أدخل رقمًا صحيحًا يبدأ من 1 واسمًا للحساب.")
+      return
+    }
+    if (numbers.some(value => value.trim() === number || Number(value) === Number(number))) {
+      setError("هذا الرقم مستخدم في هذا النوع من الحسابات؛ اختر رقمًا آخر.")
+      return
+    }
+
+    const createdAt = new Date().toISOString()
+    const party: PartyAccount = {
+      id: createId(),
+      number,
+      name,
+      phone: kind === "account" ? "" : newCounterpartyPhone.trim(),
+      openingBalance: 0,
+      openingSide: "debit",
+      createdAt,
+    }
+    const next = kind === "customer"
+      ? { ...accountingDirectory.data, customers: [...accountingDirectory.data.customers, party] }
+      : kind === "supplier"
+        ? { ...accountingDirectory.data, suppliers: [...accountingDirectory.data.suppliers, party] }
+        : {
+          ...accountingDirectory.data,
+          accounts: [...accountingDirectory.data.accounts, { ...party, type: newCounterpartyAccountType } satisfies LedgerAccount],
+        }
+
+    setBusy(true)
+    setError("")
+    setNotice("")
+    try {
+      await saveAccountingData(username, next)
+      const refreshed = await loadAccountingDirectory(username)
+      setAccountingDirectory(refreshed)
+      const key = `${kind}|${party.id}`
+      if (newCounterpartyTarget === "entry") {
+        setEntryCounterpartyKind(kind)
+        setEntryCounterparty(key)
+      } else {
+        setEditEntryCounterpartyKind(kind)
+        setEditEntryCounterparty(key)
+      }
+      setShowNewCounterparty(false)
+      setNotice(`تمت إضافة ${kind === "customer" ? "الزبون" : kind === "supplier" ? "المورد" : "الحساب"} ${number} · ${name} واختياره للحركة.`)
+    } catch (cause) {
+      setError(cause instanceof Error ? `تعذرت إضافة الحساب: ${cause.message}` : "تعذرت إضافة الحساب.")
+    } finally {
+      setBusy(false)
+    }
+  }
 
   const createBox = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -237,24 +448,27 @@ export function CashboxFinance({ username }: { username: string }) {
 
   const addEntry = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    const person = entryPerson.trim()
+    const counterparty = selectedCounterparty
     const amount = Number(entryAmount)
-    if (!selectedBox || !person || !entryDate || !Number.isFinite(amount) || amount <= 0) {
-      setError("اختر صندوقاً وأدخل اسم الطرف والتاريخ ومبلغاً أكبر من صفر.")
+    if (!selectedBox || !counterparty || !entryDate || !Number.isFinite(amount) || amount <= 0) {
+      setError("اختر صندوقاً وحساب الزبون أو المورد أو الحساب العام، وأدخل التاريخ ومبلغاً أكبر من صفر.")
       return
     }
     const entry: CashEntry = {
       id: createId(),
       boxId: selectedBox.id,
       date: entryDate,
-      person,
+      person: counterparty.name,
       debit: entryKind === "debit" ? roundAmount(amount) : 0,
       credit: entryKind === "credit" ? roundAmount(amount) : 0,
       note: entryNote.trim(),
       createdAt: new Date().toISOString(),
+      counterpartyKind: counterparty.kind,
+      counterpartyId: counterparty.id,
+      counterpartyNumber: counterparty.number,
     }
     if (await commitData({ ...data, entries: [entry, ...data.entries] }, entryKind === "debit" ? "تم تسجيل القبض وزيادة رصيد الصندوق." : "تم تسجيل الصرف ونقص رصيد الصندوق.")) {
-      setEntryPerson("")
+      setEntryCounterparty("")
       setEntryAmount("")
       setEntryNote("")
       setHistoryBoxId(selectedBox.id)
@@ -281,7 +495,8 @@ export function CashboxFinance({ username }: { username: string }) {
         setEditEntryBoxId(entry.boxId)
         setEditEntryKind(entry.debit > 0 ? "debit" : "credit")
         setEditEntryDate(entry.date)
-        setEditEntryPerson(entry.person)
+        setEditEntryCounterpartyKind(entry.counterpartyKind === "supplier" || entry.counterpartyKind === "account" ? entry.counterpartyKind : "customer")
+        setEditEntryCounterparty(entry.counterpartyKind && entry.counterpartyId ? `${entry.counterpartyKind}|${entry.counterpartyId}` : "")
         setEditEntryAmount(String(entry.debit > 0 ? entry.debit : entry.credit))
         setEditEntryNote(entry.note)
       } else {
@@ -303,20 +518,23 @@ export function CashboxFinance({ username }: { username: string }) {
   const updateEntry = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!editingEntry) return
-    const person = editEntryPerson.trim()
+    const counterparty = editCounterparty
     const amount = Number(editEntryAmount)
-    if (!data.boxes.some(box => box.id === editEntryBoxId) || !person || !editEntryDate || !Number.isFinite(amount) || amount <= 0) {
-      setError("اختر صندوقاً وأدخل اسم الطرف والتاريخ ومبلغاً أكبر من صفر.")
+    if (!data.boxes.some(box => box.id === editEntryBoxId) || !counterparty || !editEntryDate || !Number.isFinite(amount) || amount <= 0) {
+      setError("اختر صندوقاً وحساب الطرف والتاريخ، وأدخل مبلغاً أكبر من صفر.")
       return
     }
     const updatedEntry: CashEntry = {
       ...editingEntry,
       boxId: editEntryBoxId,
       date: editEntryDate,
-      person,
+      person: counterparty.name,
       debit: editEntryKind === "debit" ? roundAmount(amount) : 0,
       credit: editEntryKind === "credit" ? roundAmount(amount) : 0,
       note: editEntryNote.trim(),
+      counterpartyKind: counterparty.kind,
+      counterpartyId: counterparty.id,
+      counterpartyNumber: counterparty.number,
     }
     const next = { ...data, entries: data.entries.map(item => item.id === editingEntry.id ? updatedEntry : item) }
     if (await commitData(next, "تم تعديل الحركة وإعادة احتساب رصيد الصندوق.")) setEditingEntry(null)
@@ -339,6 +557,7 @@ export function CashboxFinance({ username }: { username: string }) {
         </header>
 
         {error && <div role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"><span>{error}</span><button type="button" onClick={() => setError("")} aria-label="إغلاق" className="rounded p-1 hover:bg-red-100"><X className="h-4 w-4" /></button></div>}
+        {directoryError && <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">تعذر تحميل قائمة الحسابات؛ لا تسجل حركة قبل حل المشكلة: {directoryError}</div>}
         {notice && <div role="status" className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800"><Check className="h-4 w-4" />{notice}</div>}
 
         <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
@@ -417,9 +636,15 @@ export function CashboxFinance({ username }: { username: string }) {
                   </label>
                 </div>
                 <div className="grid gap-3 sm:grid-cols-2">
-                  <label className="text-xs font-semibold text-slate-700">اسم الطرف (منه / له)
-                    <input required value={entryPerson} onChange={event => setEntryPerson(event.target.value)} placeholder="اسم الشخص أو الجهة" className={`${INPUT_CLASS} mt-1.5`} />
-                  </label>
+                  <CounterpartyPicker
+                    kind={entryCounterpartyKind}
+                    selectedKey={entryCounterparty}
+                    options={counterpartyOptions}
+                    disabled={!accountingDirectory || Boolean(directoryError)}
+                    onKindChange={setEntryCounterpartyKind}
+                    onSelect={setEntryCounterparty}
+                    onAdd={() => beginNewCounterparty("entry", entryCounterpartyKind)}
+                  />
                   <label className="text-xs font-semibold text-slate-700">المبلغ (₪)
                     <input required type="number" min="0.01" step="0.01" value={entryAmount} onChange={event => setEntryAmount(event.target.value)} placeholder="0.00" className={`${INPUT_CLASS} mt-1.5 text-left font-mono`} dir="ltr" />
                   </label>
@@ -427,7 +652,7 @@ export function CashboxFinance({ username }: { username: string }) {
                 <label className="block text-xs font-semibold text-slate-700">ملاحظة
                   <textarea value={entryNote} onChange={event => setEntryNote(event.target.value)} rows={2} placeholder="ملاحظة اختيارية عن الحركة..." className={`${INPUT_CLASS} mt-1.5 resize-y`} />
                 </label>
-                <button disabled={busy || loadedKey !== storageKey} type="submit"
+                <button disabled={busy || loadedKey !== storageKey || Boolean(directoryError) || !accountingDirectory || !selectedCounterparty} type="submit"
                   className={`inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold text-white transition disabled:cursor-not-allowed disabled:opacity-50 ${entryKind === "debit" ? "bg-emerald-700 hover:bg-emerald-800" : "bg-rose-700 hover:bg-rose-800"}`}>
                   {entryKind === "debit" ? <ArrowDownLeft className="h-4 w-4" /> : <ArrowUpRight className="h-4 w-4" />}
                   {entryKind === "debit" ? "تسجيل قبض · مدين" : "تسجيل صرف · دائن"}
@@ -494,12 +719,15 @@ export function CashboxFinance({ username }: { username: string }) {
                   return <tr key={entry.id} className="border-t border-slate-100 hover:bg-slate-50/70">
                     <td className="whitespace-nowrap px-4 py-3 text-xs text-slate-600">{entry.date}</td>
                     <td className="px-4 py-3 text-xs font-medium text-slate-700">{box ? `${box.number} · ${box.name}` : "صندوق محذوف"}</td>
-                    <td className="px-4 py-3 font-medium text-slate-800">{entry.person}</td>
+                    <td className="px-4 py-3 font-medium text-slate-800">{entry.counterpartyNumber ? `${entry.counterpartyNumber} · ` : ""}{entry.person}{!entry.counterpartyId && <span className="mr-2 rounded-full bg-amber-100 px-2 py-1 text-[10px] font-semibold text-amber-900">غير مربوط بحساب</span>}</td>
                     <td className="px-4 py-3 font-mono font-semibold text-emerald-700">{entry.debit ? `${formatAmount(entry.debit)} ₪` : "—"}</td>
                     <td className="px-4 py-3 font-mono font-semibold text-rose-700">{entry.credit ? `${formatAmount(entry.credit)} ₪` : "—"}</td>
                     <td className="max-w-xs px-4 py-3 text-xs text-slate-500">{entry.note || "—"}</td>
                     <td className="whitespace-nowrap px-4 py-3">
                       <div className="flex items-center gap-1">
+                        {entry.movementId ? (
+                          <span title="هذه الحركة جزء من قيد محاسبي؛ تعديلها من الصندوق غير متاح حتى لا يختل توازن القيد." className="rounded-lg bg-cyan-50 px-2 py-1 text-[10px] font-semibold text-cyan-800">قيد محاسبي مرتبط</span>
+                        ) : <>
                         <button type="button" onClick={() => requestEntryAction("edit", entry)} disabled={busy || verifyingPassword}
                           aria-label={`تعديل حركة ${entry.person}`} title="تعديل الحركة (يتطلب كلمة المرور)"
                           className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-cyan-800 hover:bg-cyan-50 disabled:opacity-50">
@@ -510,6 +738,7 @@ export function CashboxFinance({ username }: { username: string }) {
                           className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50">
                           <Trash2 className="h-3.5 w-3.5" />حذف
                         </button>
+                        </>}
                       </div>
                     </td>
                   </tr>
@@ -586,6 +815,44 @@ export function CashboxFinance({ username }: { username: string }) {
           </section>
         </div>
       )}
+      {showNewCounterparty && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/40 p-4" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) setShowNewCounterparty(false) }}>
+          <section role="dialog" aria-modal="true" aria-labelledby="cashbox-counterparty-title" className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl">
+            <div className="mb-4 flex items-center justify-between gap-3">
+              <div>
+                <h2 id="cashbox-counterparty-title" className="text-lg font-bold text-slate-900">إضافة {newCounterpartyKind === "customer" ? "زبون" : newCounterpartyKind === "supplier" ? "مورد" : "حساب"} جديد</h2>
+                <p className="mt-1 text-xs text-slate-500">سيُضاف إلى دليل النوع المحدد ويُختار مباشرةً للحركة.</p>
+              </div>
+              <button type="button" onClick={() => setShowNewCounterparty(false)} aria-label="إغلاق" className="rounded-lg p-2 text-slate-500 hover:bg-slate-100"><X className="h-4 w-4" /></button>
+            </div>
+            {error && <div role="alert" className="mb-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">{error}</div>}
+            <form onSubmit={event => void createCounterparty(event)} className="space-y-3">
+              <label className="block text-xs font-semibold text-slate-700">الرقم
+                <input required inputMode="numeric" value={newCounterpartyNumber} onChange={event => setNewCounterpartyNumber(event.target.value)} className={`${INPUT_CLASS} mt-1.5`} />
+              </label>
+              <label className="block text-xs font-semibold text-slate-700">الاسم
+                <input required autoFocus value={newCounterpartyName} onChange={event => setNewCounterpartyName(event.target.value)} className={`${INPUT_CLASS} mt-1.5`} />
+              </label>
+              {newCounterpartyKind !== "account" && (
+                <label className="block text-xs font-semibold text-slate-700">رقم الهاتف (اختياري)
+                  <input value={newCounterpartyPhone} onChange={event => setNewCounterpartyPhone(event.target.value)} className={`${INPUT_CLASS} mt-1.5`} dir="ltr" />
+                </label>
+              )}
+              {newCounterpartyKind === "account" && (
+                <label className="block text-xs font-semibold text-slate-700">تصنيف الحساب
+                  <select value={newCounterpartyAccountType} onChange={event => setNewCounterpartyAccountType(event.target.value as AccountType)} className={`${INPUT_CLASS} mt-1.5`}>
+                    {ACCOUNT_TYPES.map(type => <option key={type.value} value={type.value}>{type.label}</option>)}
+                  </select>
+                </label>
+              )}
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setShowNewCounterparty(false)} className="rounded-xl border border-slate-200 px-4 py-2 text-sm text-slate-700 hover:bg-slate-50">إلغاء</button>
+                <button type="submit" disabled={busy || !accountingDirectory} className="inline-flex items-center gap-2 rounded-xl bg-cyan-700 px-4 py-2 text-sm font-semibold text-white hover:bg-cyan-800 disabled:opacity-50"><Plus className="h-4 w-4" />إضافة واختيار</button>
+              </div>
+            </form>
+          </section>
+        </div>
+      )}
       {editingEntry && (
         <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/40 p-4" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) setEditingEntry(null) }}>
           <section role="dialog" aria-modal="true" aria-labelledby="cashbox-entry-edit-title" className="w-full max-w-lg rounded-2xl bg-white p-5 shadow-2xl">
@@ -612,9 +879,15 @@ export function CashboxFinance({ username }: { username: string }) {
                 </label>
               </div>
               <div className="grid gap-3 sm:grid-cols-2">
-                <label className="block text-xs font-semibold text-slate-700">اسم الطرف
-                  <input required value={editEntryPerson} onChange={event => setEditEntryPerson(event.target.value)} className={`${INPUT_CLASS} mt-1.5`} />
-                </label>
+                <CounterpartyPicker
+                  kind={editEntryCounterpartyKind}
+                  selectedKey={editEntryCounterparty}
+                  options={counterpartyOptions}
+                  disabled={!accountingDirectory || Boolean(directoryError)}
+                  onKindChange={setEditEntryCounterpartyKind}
+                  onSelect={setEditEntryCounterparty}
+                  onAdd={() => beginNewCounterparty("edit", editEntryCounterpartyKind)}
+                />
                 <label className="block text-xs font-semibold text-slate-700">المبلغ (₪)
                   <input required type="number" min="0.01" step="0.01" value={editEntryAmount} onChange={event => setEditEntryAmount(event.target.value)} className={`${INPUT_CLASS} mt-1.5 text-left font-mono`} dir="ltr" />
                 </label>

@@ -1,7 +1,7 @@
 "use client"
 
-import { useEffect, useMemo, useState } from "react"
-import { FolderOpen, Plus, Printer, RotateCcw, Save, Trash2 } from "lucide-react"
+import { useEffect, useMemo, useState, type ChangeEvent } from "react"
+import { Copy, FolderOpen, Plus, Printer, RotateCcw, Save, Trash2 } from "lucide-react"
 import { centralStorageEnabled, centralStorageGet, centralStorageSet } from "../lib/central-storage"
 
 type InvoiceItem = {
@@ -30,6 +30,8 @@ type InvoiceDraft = {
   receiptNumber: string
   notes: string
   customAmountInWords: string
+  stampEnabled: boolean
+  stampImage: string
 }
 type SavedInvoice = InvoiceDraft & { id: string; updatedAt: string }
 
@@ -120,6 +122,59 @@ function createItem(): InvoiceItem {
   return { id: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`, code: "", name: "", unit: "", quantity: "1", unitPrice: "0" }
 }
 
+async function isolateBlueStamp(file: File) {
+  if (!file.type.startsWith("image/")) throw new Error("اختر ملف صورة صالحاً.")
+  if (file.size > 10 * 1024 * 1024) throw new Error("حجم الصورة يتجاوز 10 ميغابايت.")
+
+  const image = await createImageBitmap(file)
+  const scale = Math.min(1, 1600 / Math.max(image.width, image.height))
+  const canvas = document.createElement("canvas")
+  canvas.width = Math.max(1, Math.round(image.width * scale))
+  canvas.height = Math.max(1, Math.round(image.height * scale))
+  const context = canvas.getContext("2d", { willReadFrequently: true })
+  if (!context) throw new Error("تعذرت معالجة الصورة في هذا المتصفح.")
+  context.drawImage(image, 0, 0, canvas.width, canvas.height)
+  image.close()
+
+  const pixels = context.getImageData(0, 0, canvas.width, canvas.height)
+  let left = canvas.width
+  let top = canvas.height
+  let right = -1
+  let bottom = -1
+  for (let index = 0; index < pixels.data.length; index += 4) {
+    const red = pixels.data[index]
+    const green = pixels.data[index + 1]
+    const blue = pixels.data[index + 2]
+    const contrast = blue - Math.max(red, green)
+    const alpha = Math.max(0, Math.min(255, Math.round((contrast - 6) * 5)))
+    pixels.data[index + 3] = alpha
+    if (alpha > 16) {
+      const pixel = index / 4
+      const x = pixel % canvas.width
+      const y = Math.floor(pixel / canvas.width)
+      left = Math.min(left, x)
+      top = Math.min(top, y)
+      right = Math.max(right, x)
+      bottom = Math.max(bottom, y)
+    }
+  }
+  if (right < left || bottom < top) throw new Error("لم يُعثر على حبر أزرق. استخدم صورة لختم أزرق على خلفية فاتحة.")
+
+  context.putImageData(pixels, 0, 0)
+  const padding = Math.max(2, Math.round(Math.max(right - left, bottom - top) * 0.025))
+  const cropLeft = Math.max(0, left - padding)
+  const cropTop = Math.max(0, top - padding)
+  const cropRight = Math.min(canvas.width - 1, right + padding)
+  const cropBottom = Math.min(canvas.height - 1, bottom + padding)
+  const output = document.createElement("canvas")
+  output.width = cropRight - cropLeft + 1
+  output.height = cropBottom - cropTop + 1
+  const outputContext = output.getContext("2d")
+  if (!outputContext) throw new Error("تعذر تجهيز صورة الختم.")
+  outputContext.drawImage(canvas, cropLeft, cropTop, output.width, output.height, 0, 0, output.width, output.height)
+  return output.toDataURL("image/png")
+}
+
 export function SalesInvoice({ username }: { username: string }) {
   const normalizedUsername = username.normalize("NFKC").trim().toLocaleLowerCase("en-US")
   const numberStorageKey = `sales_invoice_next_number:${normalizedUsername}`
@@ -139,6 +194,10 @@ export function SalesInvoice({ username }: { username: string }) {
   const [receiptNumber, setReceiptNumber] = useState("")
   const [notes, setNotes] = useState("")
   const [customAmountInWords, setCustomAmountInWords] = useState("")
+  const [stampEnabled, setStampEnabled] = useState(false)
+  const [stampImage, setStampImage] = useState("")
+  const [stampProcessing, setStampProcessing] = useState(false)
+  const [stampError, setStampError] = useState("")
   const [error, setError] = useState("")
   const [savedInvoices, setSavedInvoices] = useState<SavedInvoice[]>([])
   const [savedInvoicesReady, setSavedInvoicesReady] = useState(false)
@@ -189,10 +248,20 @@ export function SalesInvoice({ username }: { username: string }) {
   const currentDraft: InvoiceDraft = {
     invoiceNumber, date, licenseNumber, customerName, customerAddress, items, currency,
     discountAmount, discountRate, taxRate, cashPayment, checkPayment, receiptNumber, notes, customAmountInWords,
+    stampEnabled, stampImage,
   }
 
   const updateItem = (id: string, field: keyof Omit<InvoiceItem, "id">, value: string) => {
     setItems(current => current.map(item => item.id === id ? { ...item, [field]: value } : item))
+  }
+
+  const duplicateItem = (id: string) => {
+    setItems(current => {
+      const index = current.findIndex(item => item.id === id)
+      if (index < 0) return current
+      const duplicate = { ...current[index], id: createItem().id }
+      return [...current.slice(0, index + 1), duplicate, ...current.slice(index + 1)]
+    })
   }
 
   const startNewInvoice = () => {
@@ -219,6 +288,9 @@ export function SalesInvoice({ username }: { username: string }) {
     setReceiptNumber("")
     setNotes("")
     setCustomAmountInWords("")
+    setStampEnabled(false)
+    setStampImage("")
+    setStampError("")
     setCurrentSavedId(null)
     setError("")
   }
@@ -271,6 +343,9 @@ export function SalesInvoice({ username }: { username: string }) {
     setReceiptNumber(invoice.receiptNumber)
     setNotes(invoice.notes)
     setCustomAmountInWords(invoice.customAmountInWords)
+    setStampEnabled(invoice.stampEnabled ?? false)
+    setStampImage(invoice.stampImage ?? "")
+    setStampError("")
     setCurrentSavedId(invoice.id)
     setError("")
   }
@@ -289,12 +364,32 @@ export function SalesInvoice({ username }: { username: string }) {
   }
 
   const printInvoice = () => {
+    if (stampEnabled && !stampImage) {
+      setStampError("ارفع صورة الختم أو اختر «بدون ختم» قبل الطباعة.")
+      return
+    }
     if (!items.some(item => item.name.trim())) {
       setError("أدخل صنفاً واحداً على الأقل قبل طباعة الفاتورة.")
       return
     }
     setError("")
     window.print()
+  }
+
+  const handleStampUpload = async (event: ChangeEvent<HTMLInputElement>) => {
+    const input = event.currentTarget
+    const file = input.files?.[0]
+    if (!file) return
+    setStampProcessing(true)
+    setStampError("")
+    try {
+      setStampImage(await isolateBlueStamp(file))
+    } catch (cause) {
+      setStampError(cause instanceof Error ? cause.message : "تعذرت معالجة صورة الختم.")
+    } finally {
+      setStampProcessing(false)
+      input.value = ""
+    }
   }
 
   return (
@@ -365,6 +460,31 @@ export function SalesInvoice({ username }: { username: string }) {
               </div>
             </section>
 
+            <section className="border-t border-slate-100 pt-4">
+              <h2 className="mb-3 text-sm font-bold text-slate-800">ختم الفاتورة</h2>
+              <div role="radiogroup" aria-label="اختيار ختم الفاتورة" className="flex gap-2">
+                <label className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold ${!stampEnabled ? "border-cyan-700 bg-cyan-50 text-cyan-900" : "border-slate-200 text-slate-600"}`}>
+                  <input type="radio" name="invoice-stamp" checked={!stampEnabled} onChange={() => { setStampEnabled(false); setStampError("") }} className="accent-cyan-700" />بدون ختم
+                </label>
+                <label className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold ${stampEnabled ? "border-cyan-700 bg-cyan-50 text-cyan-900" : "border-slate-200 text-slate-600"}`}>
+                  <input type="radio" name="invoice-stamp" checked={stampEnabled} onChange={() => { setStampEnabled(true); setStampError("") }} className="accent-cyan-700" />إضافة ختم
+                </label>
+              </div>
+              {stampEnabled && <div className="mt-3 space-y-3">
+                <label className="block text-xs font-semibold text-slate-600">صورة الختم
+                  <input type="file" accept="image/*" onChange={event => void handleStampUpload(event)} disabled={stampProcessing} className={`${INPUT_CLASS} mt-1.5 file:ml-3 file:rounded-md file:border-0 file:bg-cyan-50 file:px-3 file:py-1 file:text-xs file:font-semibold file:text-cyan-800`} />
+                </label>
+                <p className="text-[11px] text-slate-500">تُعزل الكتابة الزرقاء عن الخلفية وتُحفظ بخلفية شفافة. أفضل نتيجة مع ختم أزرق على ورق فاتح.</p>
+                {stampProcessing && <p role="status" className="text-xs text-cyan-800">جاري معالجة صورة الختم...</p>}
+                {stampImage && <div className="flex items-center gap-3 rounded-lg border border-slate-200 bg-slate-50 p-2">
+                  <img src={stampImage} alt="معاينة الختم بعد إزالة الخلفية" className="h-16 w-24 object-contain" />
+                  <span className="flex-1 text-xs font-medium text-slate-600">الختم جاهز للفاتورة</span>
+                  <button type="button" onClick={() => { setStampImage(""); setStampError("") }} className="rounded-md p-2 text-rose-700 hover:bg-rose-50" aria-label="إزالة صورة الختم" title="إزالة صورة الختم"><Trash2 className="h-4 w-4" /></button>
+                </div>}
+                {stampError && <p role="alert" className="text-xs text-rose-700">{stampError}</p>}
+              </div>}
+            </section>
+
             <section>
               <div className="mb-3 flex items-center justify-between gap-2">
                 <h2 className="text-sm font-bold text-slate-800">الأصناف</h2>
@@ -373,7 +493,7 @@ export function SalesInvoice({ username }: { username: string }) {
               <div className="space-y-3">
                 {items.map((item, index) => (
                   <fieldset key={item.id} className="grid grid-cols-2 gap-2 rounded-xl border border-slate-200 p-3 sm:grid-cols-3">
-                    <legend className="px-1 text-xs font-semibold text-slate-500">الصنف {index + 1}</legend>
+                    <legend className="flex items-center gap-2 px-1 text-xs font-semibold text-slate-500">الصنف {index + 1}<button type="button" onClick={() => duplicateItem(item.id)} className="inline-flex items-center gap-1 rounded-md bg-cyan-50 px-2 py-1 text-[10px] font-semibold text-cyan-800 hover:bg-cyan-100"><Copy className="h-3 w-3" />تكرار الصنف</button></legend>
                     <label className="text-[11px] text-slate-500">رقم الصنف<input value={item.code} onChange={event => updateItem(item.id, "code", event.target.value)} className={`${INPUT_CLASS} mt-1`} /></label>
                     <label className="col-span-2 text-[11px] text-slate-500 sm:col-span-2">اسم الصنف<input value={item.name} onChange={event => updateItem(item.id, "name", event.target.value)} className={`${INPUT_CLASS} mt-1`} /></label>
                     <label className="text-[11px] text-slate-500">الوحدة<input value={item.unit} onChange={event => updateItem(item.id, "unit", event.target.value)} className={`${INPUT_CLASS} mt-1`} /></label>
@@ -478,6 +598,7 @@ export function SalesInvoice({ username }: { username: string }) {
               <div dir="rtl" className="flex min-h-[31mm] items-center justify-around text-[11px]">
                 <div className="text-center">
                   <p className="mb-3 font-semibold">توقيع المشغّل المرخّص:</p>
+                  {stampEnabled && stampImage && <img src={stampImage} alt="ختم المشغّل المرخّص" className="mx-auto h-[18mm] w-[28mm] object-contain" />}
                 </div>
                 <p>اسم وتوقيع المستلم:</p>
               </div>

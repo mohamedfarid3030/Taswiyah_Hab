@@ -3,8 +3,9 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react"
 import * as XLSX from "xlsx"
 import * as XLSXStyle from "xlsx-js-style"
-import { AlertTriangle, Bell, BellRing, Check, ChevronDown, Download, FileSpreadsheet, Filter, Pencil, Plus, Search, ShieldCheck, Trash2, Upload, Users, X } from "lucide-react"
+import { AlertTriangle, Bell, BellRing, Check, ChevronDown, Download, FileSpreadsheet, Filter, History, MessageCircle, Pencil, Plus, Search, ShieldCheck, Trash2, Upload, Users, X } from "lucide-react"
 import { centralStorageEnabled, centralStorageGet, centralStorageSet, verifyUserPassword } from "../lib/central-storage"
+import { readCustomerBalancePdf } from "../lib/customer-balance-pdf"
 import { REPORT_LOGO_PRINT_STYLES, reportLogoMarkup } from "../lib/report-branding"
 import { useGlobalLoading } from "./global-loading"
 
@@ -654,6 +655,30 @@ type CustomerDataset = {
   fileName: string
   importedAt: string
   records: CustomerBalance[]
+}
+
+type CustomerBalanceChange = {
+  customerNumber: string
+  name: string
+  oldBalance: number | null
+  oldDirection: CustomerBalance["balanceDirection"] | null
+  newBalance: number | null
+  newDirection: CustomerBalance["balanceDirection"] | null
+  difference: number | null
+  status: "added" | "changed" | "missing"
+}
+
+type CustomerBalanceUpdate = {
+  id: string
+  fileName: string
+  importedAt: string
+  changes: CustomerBalanceChange[]
+}
+
+type CustomerBalancePdfPreview = {
+  fileName: string
+  importedAt: string
+  records: Array<{ record: CustomerBalance; confidence: number }>
 }
 
 export type MissingCustomerPolicy = "keep_zero" | "hide_keep_history"
@@ -1675,6 +1700,84 @@ function mergeCustomerRecords(
   return { records: [...recordsByNumber.values()], added, updated }
 }
 
+function signedCustomerBalance(balance: number | null, direction: CustomerBalance["balanceDirection"] | null): number | null {
+  if (balance === null || direction === null) return null
+  const amount = Math.abs(Number(balance) || 0)
+  return direction === "payable" ? -amount : amount
+}
+
+function createCustomerBalanceChanges(
+  existingRecords: CustomerBalance[],
+  importedRecords: CustomerBalance[],
+  missingCustomerPolicy: MissingCustomerPolicy,
+): CustomerBalanceChange[] {
+  const existingByNumber = new Map(existingRecords.map(record => [normalizeCustomerNumber(record.customerNumber), record]))
+  const importedByNumber = new Map(importedRecords.map(record => [normalizeCustomerNumber(record.customerNumber), record]))
+  const numbers = new Set([...existingByNumber.keys(), ...importedByNumber.keys()])
+  const changes: CustomerBalanceChange[] = []
+
+  for (const customerNumber of numbers) {
+    if (!customerNumber) continue
+    const oldRecord = existingByNumber.get(customerNumber)
+    const newRecord = importedByNumber.get(customerNumber)
+    if (!oldRecord && newRecord) {
+      changes.push({
+        customerNumber,
+        name: newRecord.name,
+        oldBalance: 0,
+        oldDirection: "unspecified",
+        newBalance: newRecord.balance,
+        newDirection: newRecord.balanceDirection,
+        difference: signedCustomerBalance(newRecord.balance, newRecord.balanceDirection),
+        status: "added",
+      })
+      continue
+    }
+    if (!oldRecord) continue
+    if (!newRecord) {
+      if (missingCustomerPolicy === "hide_keep_history") {
+        changes.push({
+          customerNumber,
+          name: oldRecord.name,
+          oldBalance: oldRecord.balance,
+          oldDirection: oldRecord.balanceDirection,
+          newBalance: null,
+          newDirection: null,
+          difference: null,
+          status: "missing",
+        })
+      } else if (oldRecord.balance !== 0 || oldRecord.balanceDirection !== "unspecified") {
+        changes.push({
+          customerNumber,
+          name: oldRecord.name,
+          oldBalance: oldRecord.balance,
+          oldDirection: oldRecord.balanceDirection,
+          newBalance: 0,
+          newDirection: "unspecified",
+          difference: -(signedCustomerBalance(oldRecord.balance, oldRecord.balanceDirection) ?? 0),
+          status: "changed",
+        })
+      }
+      continue
+    }
+    if (Math.abs(Number(oldRecord.balance) || 0) === Math.abs(Number(newRecord.balance) || 0) &&
+      oldRecord.balanceDirection === newRecord.balanceDirection) continue
+    const oldSigned = signedCustomerBalance(oldRecord.balance, oldRecord.balanceDirection) ?? 0
+    const newSigned = signedCustomerBalance(newRecord.balance, newRecord.balanceDirection) ?? 0
+    changes.push({
+      customerNumber,
+      name: newRecord.name || oldRecord.name,
+      oldBalance: oldRecord.balance,
+      oldDirection: oldRecord.balanceDirection,
+      newBalance: newRecord.balance,
+      newDirection: newRecord.balanceDirection,
+      difference: newSigned - oldSigned,
+      status: "changed",
+    })
+  }
+  return changes
+}
+
 function localDateString(date = new Date()): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`
 }
@@ -1940,6 +2043,8 @@ function recordAgreementChecks(previous: CustomerBalance, incoming: CustomerBala
 
 export function CustomerBalances({
   onDueRemindersChange,
+  onBalanceHistoryCountChange,
+  openHistoryRequest = 0,
   remindersEnabled = true,
   visible = true,
   username,
@@ -1947,6 +2052,8 @@ export function CustomerBalances({
   missingCustomerPolicyReady = true,
 }: {
   onDueRemindersChange?: (count: number) => void
+  onBalanceHistoryCountChange?: (count: number) => void
+  openHistoryRequest?: number
   remindersEnabled?: boolean
   visible?: boolean
   username: string
@@ -1956,6 +2063,7 @@ export function CustomerBalances({
   const normalizedUsername = username.normalize("NFKC").trim().toLocaleLowerCase("en-US")
   const storageKey = `${STORAGE_KEY}:${normalizedUsername}`
   const deletedDatasetKey = `${storageKey}:deleted`
+  const balanceHistoryStorageKey = `${storageKey}:updates`
   const blocklistStorageKey = `customer_balances_blocklist:${normalizedUsername}`
   const paymentCriteriaStorageKey = `${storageKey}:payment_criteria`
   const inputRef = useRef<HTMLInputElement>(null)
@@ -1963,6 +2071,8 @@ export function CustomerBalances({
   const messageTemplateTextAreaRef = useRef<HTMLTextAreaElement>(null)
   const bulkImageMessageTextAreaRef = useRef<HTMLTextAreaElement>(null)
   const [dataset, setDataset] = useState<CustomerDataset | null>(null)
+  const [pdfPreview, setPdfPreview] = useState<CustomerBalancePdfPreview | null>(null)
+  const [pdfProgress, setPdfProgress] = useState("")
   const [openCustomerNumber, setOpenCustomerNumber] = useState<string | null>(null)
   const [customerShortcutNumber, setCustomerShortcutNumber] = useState<string | null>(null)
   const [statementCustomerNumber, setStatementCustomerNumber] = useState<string | null>(null)
@@ -2003,10 +2113,12 @@ export function CustomerBalances({
   const [blockReasons, setBlockReasons] = useState<Record<string, string>>({})
   const [showPaymentClassification, setShowPaymentClassification] = useState(true)
   const [showCustomerHistory, setShowCustomerHistory] = useState(false)
+  const [customerDirectoryOpen, setCustomerDirectoryOpen] = useState(false)
+  const [customerDirectoryQuery, setCustomerDirectoryQuery] = useState("")
   const [customerHistoryPage, setCustomerHistoryPage] = useState(1)
   const [blockedContactNumber, setBlockedContactNumber] = useState<string | null>(null)
   const [blockedContactMessage, setBlockedContactMessage] = useState("")
-  const [blockedContactAction, setBlockedContactAction] = useState<"whatsapp" | "statement" | "image" | null>(null)
+  const [blockedContactAction, setBlockedContactAction] = useState<"whatsapp" | "statement" | "message" | "image" | null>(null)
   const [filters, setFilters] = useState<Filters>(defaultFilters)
   const [reportOpen, setReportOpen] = useState(false)
   const [reportType, setReportType] = useState<CustomerReportType>("balances")
@@ -2014,6 +2126,10 @@ export function CustomerBalances({
   const [paymentDateTo, setPaymentDateTo] = useState("")
   const [reportAmountFrom, setReportAmountFrom] = useState("")
   const [reportAmountTo, setReportAmountTo] = useState("")
+  const [balanceHistory, setBalanceHistory] = useState<CustomerBalanceUpdate[]>([])
+  const [loadedBalanceHistoryKey, setLoadedBalanceHistoryKey] = useState<string | null>(null)
+  const [balanceHistoryOpen, setBalanceHistoryOpen] = useState(false)
+  const [selectedBalanceUpdateId, setSelectedBalanceUpdateId] = useState<string | null>(null)
   const [ready, setReady] = useState(false)
   const [loadedStorageKey, setLoadedStorageKey] = useState<string | null>(null)
   const [loadedBlocklistKey, setLoadedBlocklistKey] = useState<string | null>(null)
@@ -2021,8 +2137,11 @@ export function CustomerBalances({
   const [hasBlocklistChanges, setHasBlocklistChanges] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const [balanceHistoryError, setBalanceHistoryError] = useState("")
   const [notice, setNotice] = useState("")
   const [now, setNow] = useState(() => new Date())
+  const selectedBalanceUpdate = balanceHistory.find(update => update.id === selectedBalanceUpdateId) ?? balanceHistory[0]
+  const lastHistoryRequest = useRef(openHistoryRequest)
   useGlobalLoading(visible && !ready && !error, "جاري تحميل أرصدة الزبائن...")
   useGlobalLoading(visible && busy, "جاري معالجة بيانات الزبائن...")
   const today = localDateString(now)
@@ -2100,11 +2219,14 @@ export function CustomerBalances({
     setHasChanges(false)
     setLoadedStorageKey(null)
     setDataset(null)
+    setBalanceHistory([])
+    setLoadedBalanceHistoryKey(null)
     setOpenCustomerNumber(null)
     setCustomerShortcutNumber(null)
     setStatementCustomerNumber(null)
     setStatementFile(null)
     setError("")
+    setBalanceHistoryError("")
     setNotice("")
     setFilters(defaultFilters)
     const load = async () => {
@@ -2126,9 +2248,24 @@ export function CustomerBalances({
           const raw = wasDeleted ? null : localStorage.getItem(storageKey)
           stored = raw ? JSON.parse(raw) as CustomerDataset : null
         }
+        let storedHistory: CustomerBalanceUpdate[] = []
+        try {
+          if (centralStorageEnabled) {
+            storedHistory = await centralStorageGet<CustomerBalanceUpdate[]>(balanceHistoryStorageKey) ?? []
+          } else {
+            const historyRaw = localStorage.getItem(balanceHistoryStorageKey)
+            storedHistory = historyRaw ? JSON.parse(historyRaw) as CustomerBalanceUpdate[] : []
+          }
+        } catch (cause) {
+          if (active) setBalanceHistoryError(cause instanceof Error
+            ? `تعذر تحميل سجل فروقات الأرصدة: ${cause.message}`
+            : "تعذر تحميل سجل فروقات الأرصدة.")
+        }
         if (active) {
           setDataset(normalizeStoredDataset(stored))
           setLoadedStorageKey(storageKey)
+          setBalanceHistory(Array.isArray(storedHistory) ? storedHistory : [])
+          setLoadedBalanceHistoryKey(balanceHistoryStorageKey)
         }
       } catch (cause) {
         if (active) setError(cause instanceof Error ? `تعذر تحميل البيانات المحفوظة: ${cause.message}` : "تعذر تحميل البيانات المحفوظة.")
@@ -2138,7 +2275,19 @@ export function CustomerBalances({
     }
     void load()
     return () => { active = false }
-  }, [storageKey])
+  }, [balanceHistoryStorageKey, storageKey])
+
+  useEffect(() => {
+    if (loadedBalanceHistoryKey !== balanceHistoryStorageKey) return
+    onBalanceHistoryCountChange?.(balanceHistory.length)
+  }, [balanceHistory.length, balanceHistoryStorageKey, loadedBalanceHistoryKey, onBalanceHistoryCountChange])
+
+  useEffect(() => {
+    if (!openHistoryRequest || openHistoryRequest === lastHistoryRequest.current) return
+    lastHistoryRequest.current = openHistoryRequest
+    setSelectedBalanceUpdateId(balanceHistory[0]?.id ?? null)
+    setBalanceHistoryOpen(true)
+  }, [balanceHistory, openHistoryRequest])
 
   useEffect(() => {
     if (!missingCustomerPolicyReady || loadedStorageKey !== storageKey || !dataset || missingCustomerPolicy !== "keep_zero") return
@@ -2446,6 +2595,13 @@ export function CustomerBalances({
         .map(({ record }) => record)
       : records
   }, [currentStatementRecords, filters, now])
+
+  const customerDirectoryRecords = useMemo(() => {
+    const query = normalizeHeader(customerDirectoryQuery)
+    return [...(dataset?.records ?? [])]
+      .filter(record => !query || normalizeHeader(`${record.customerNumber} ${record.name} ${record.phone}`).includes(query))
+      .sort((left, right) => left.customerNumber.localeCompare(right.customerNumber, "ar", { numeric: true, sensitivity: "base" }) || left.name.localeCompare(right.name, "ar"))
+  }, [customerDirectoryQuery, dataset])
 
   const customerHistoryRecords = useMemo(
     () => [...(dataset?.records ?? [])].sort((left, right) => left.name.localeCompare(right.name, "ar")),
@@ -2868,16 +3024,16 @@ export function CustomerBalances({
     }))
   }
 
-  const startStatementUpload = (record: CustomerBalance) => {
+  const startStatementUpload = (record: CustomerBalance, mode: "both" | "message" = "both") => {
     const blocked = blockedCustomers.some(customer => customer.customerNumber === record.customerNumber)
     if (blocked) {
-      setBlockedContactAction("statement")
+      setBlockedContactAction(mode === "message" ? "message" : "statement")
       setBlockedContactMessage("")
       setBlockedContactNumber(record.customerNumber)
       return
     }
     setStatementCustomerNumber(record.customerNumber)
-    setStatementMode("both")
+    setStatementMode(mode)
     setStatementMessageType(activeWeeklyAgreement(record) ? "weekly_installment" : "statement")
     setWeeklyInstallmentAmountInput(String(weeklyInstallmentAmount(record) ?? ""))
     setStatementFile(null)
@@ -3040,50 +3196,204 @@ export function CustomerBalances({
     !!statementFile &&
     !!navigator.canShare?.({ files: [statementFile] })
 
+  const applyImportedRecords = (fileName: string, records: CustomerBalance[], importedAt: string) => {
+    const uniqueRecords = [...new Map(records.map(record => [record.customerNumber, record])).values()]
+    const balanceUpdate = dataset ? {
+      id: createActionId(),
+      fileName,
+      importedAt,
+      changes: createCustomerBalanceChanges(dataset.records, uniqueRecords, missingCustomerPolicy),
+    } satisfies CustomerBalanceUpdate : null
+    const merged = mergeCustomerRecords(dataset?.records ?? [], uniqueRecords, importedAt, missingCustomerPolicy)
+    const importedByNumber = new Map(uniqueRecords.map(record => [record.customerNumber, record]))
+    const refreshedBlocklist = blockedCustomers.map(blocked => {
+      const imported = importedByNumber.get(blocked.customerNumber)
+      return imported ? { ...blocked, name: imported.name, phone: imported.phone } : blocked
+    })
+    if (refreshedBlocklist.some((blocked, index) =>
+      blocked.name !== blockedCustomers[index]?.name || blocked.phone !== blockedCustomers[index]?.phone,
+    )) {
+      setBlockedCustomers(refreshedBlocklist)
+      setHasBlocklistChanges(true)
+    }
+    setDataset({ fileName, importedAt, records: merged.records })
+    setHasChanges(true)
+    if (balanceUpdate) {
+      const nextHistory = [balanceUpdate, ...balanceHistory]
+      setBalanceHistory(nextHistory)
+      setSelectedBalanceUpdateId(balanceUpdate.id)
+      setBalanceHistoryOpen(true)
+      void (async () => {
+        try {
+          if (centralStorageEnabled) {
+            await centralStorageSet(balanceHistoryStorageKey, nextHistory)
+          } else {
+            localStorage.setItem(balanceHistoryStorageKey, JSON.stringify(nextHistory))
+          }
+          setBalanceHistoryError("")
+        } catch (cause) {
+          setBalanceHistoryError(cause instanceof Error
+            ? `تم تحديث الأرصدة، لكن تعذر حفظ سجل الفروقات: ${cause.message}`
+            : "تم تحديث الأرصدة، لكن تعذر حفظ سجل الفروقات.")
+        }
+      })()
+    }
+    setFilters(defaultFilters)
+    const missingCount = merged.records.filter(record => record.isInLatestStatement === false).length
+    setNotice(`تم تحديث ${merged.updated.toLocaleString("ar")} زبوناً وإضافة ${merged.added.toLocaleString("ar")} جديداً. ${missingCustomerPolicy === "keep_zero"
+      ? `تم إبقاء ${missingCount.toLocaleString("ar")} زبوناً غير ظاهر برصيد صفر.`
+      : `تم الاحتفاظ بسجلات ${missingCount.toLocaleString("ar")} زبوناً غير ظاهر دون عرضهم في الأرصدة الحالية.`}`)
+  }
+
+  const exportBalanceUpdate = (update: CustomerBalanceUpdate) => {
+    const directionLabel = (direction: CustomerBalanceChange["oldDirection"]) => direction === "receivable"
+      ? "له"
+      : direction === "payable" ? "عليه" : direction === "unspecified" ? "غير محدد" : "غير موجود"
+    const statusLabel = (status: CustomerBalanceChange["status"]) => status === "added"
+      ? "زبون جديد"
+      : status === "missing" ? "غير موجود في الكشف الجديد" : "تغير الرصيد"
+    const rows = update.changes.map(change => ({
+      "رقم الزبون": change.customerNumber,
+      "اسم الزبون": change.name,
+      "الرصيد القديم": change.oldBalance ?? "",
+      "اتجاه الرصيد القديم": directionLabel(change.oldDirection),
+      "الرصيد الجديد": change.newBalance ?? "",
+      "اتجاه الرصيد الجديد": directionLabel(change.newDirection),
+      "الفرق (الجديد - القديم)": change.difference ?? "",
+      "الحالة": statusLabel(change.status),
+    }))
+    const workbook = XLSX.utils.book_new()
+    const headers = ["رقم الزبون", "اسم الزبون", "الرصيد القديم", "اتجاه الرصيد القديم", "الرصيد الجديد", "اتجاه الرصيد الجديد", "الفرق (الجديد - القديم)", "الحالة"]
+    const worksheet = rows.length
+      ? XLSX.utils.json_to_sheet(rows, { header: headers })
+      : XLSX.utils.aoa_to_sheet([headers])
+    XLSX.utils.book_append_sheet(workbook, worksheet, "فروقات الأرصدة")
+    XLSX.writeFile(workbook, `فروقات-أرصدة-الزبائن-${update.importedAt.slice(0, 10)}.xlsx`)
+  }
+
+  const exportBalanceUpdatePdf = (update: CustomerBalanceUpdate) => {
+    const printWindow = window.open("", "_blank", "width=1200,height=850")
+    if (!printWindow) {
+      window.alert("تعذر فتح كشف PDF. اسمح بالنوافذ المنبثقة ثم أعد المحاولة.")
+      return
+    }
+    const escapeHtml = (value: unknown) => String(value ?? "").replace(/[&<>"']/g, character => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    })[character] ?? character)
+    const directionLabel = (direction: CustomerBalanceChange["oldDirection"]) => direction === "receivable"
+      ? "له"
+      : direction === "payable" ? "عليه" : direction === "unspecified" ? "غير محدد" : "غير موجود"
+    const statusLabel = (status: CustomerBalanceChange["status"]) => status === "added"
+      ? "زبون جديد"
+      : status === "missing" ? "غير موجود في الكشف الجديد" : "تغير الرصيد"
+    const rows = update.changes.map(change => {
+      const differenceClass = change.difference === null ? "neutral" : change.difference < 0 ? "negative" : "positive"
+      const oldBalance = change.oldBalance === null ? "—" : `${formatAmount(change.oldBalance)} ${directionLabel(change.oldDirection)}`
+      const newBalance = change.newBalance === null ? "غير موجود" : `${formatAmount(change.newBalance)} ${directionLabel(change.newDirection)}`
+      const difference = change.difference === null ? "—" : `${change.difference > 0 ? "+" : ""}${formatAmount(change.difference)}`
+      return `<tr><td dir="ltr">${escapeHtml(change.customerNumber)}</td><td>${escapeHtml(change.name)}</td><td>${escapeHtml(oldBalance)}</td><td>${escapeHtml(newBalance)}</td><td class="${differenceClass}">${escapeHtml(difference)}</td><td>${escapeHtml(statusLabel(change.status))}</td></tr>`
+    }).join("")
+    const changedCount = update.changes.filter(change => change.status === "changed").length
+    const addedCount = update.changes.filter(change => change.status === "added").length
+    const missingCount = update.changes.filter(change => change.status === "missing").length
+    printWindow.document.open()
+    printWindow.document.write(`<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>فروقات أرصدة الزبائن</title><style>${REPORT_LOGO_PRINT_STYLES}
+      @page{size:A4 landscape;margin:10mm}*{box-sizing:border-box}body{font-family:Arial,sans-serif;color:#172033;font-size:10px;line-height:1.5}h1{font-size:21px;margin:0 0 6px}.meta{color:#475569;margin:0 0 14px}.summary{display:flex;gap:8px;margin-bottom:14px}.summary span{border:1px solid #cbd5e1;border-radius:8px;padding:7px 12px}.summary b{margin-left:4px}table{width:100%;border-collapse:collapse;table-layout:fixed}th,td{border:1px solid #cbd5e1;padding:7px;text-align:right;vertical-align:top;overflow-wrap:anywhere}th{background:#e2e8f0}tbody tr:nth-child(even){background:#f8fafc}.positive{color:#15803d;background:#f0fdf4;font-weight:bold}.negative{color:#b91c1c;background:#fef2f2;font-weight:bold}.neutral{color:#64748b;font-weight:bold}.legend{margin-top:12px;color:#475569;font-size:9px}.legend .green{color:#15803d;font-weight:bold}.legend .red{color:#b91c1c;font-weight:bold}@media print{body{print-color-adjust:exact;-webkit-print-color-adjust:exact}}
+      </style></head><body>${reportLogoMarkup()}<h1>كشف فروقات أرصدة الزبائن</h1><p class="meta">الملف: ${escapeHtml(update.fileName)} · تاريخ التحديث: ${escapeHtml(new Date(update.importedAt).toLocaleString("ar"))}</p><div class="summary"><span><b>إجمالي الفروقات:</b>${update.changes.length.toLocaleString("ar")}</span><span><b>أرصدة متغيرة:</b>${changedCount.toLocaleString("ar")}</span><span><b>زبائن جدد:</b>${addedCount.toLocaleString("ar")}</span><span><b>غير موجودين بالكشف:</b>${missingCount.toLocaleString("ar")}</span></div><table><thead><tr><th>رقم الزبون</th><th>اسم الزبون</th><th>الرصيد القديم</th><th>الرصيد الجديد</th><th>الفرق</th><th>الحالة</th></tr></thead><tbody>${rows || `<tr><td colspan="6">لا توجد فروقات في هذا التحديث.</td></tr>`}</tbody></table><p class="legend"><span class="green">الأخضر: فرق موجب (زيادة محاسبية).</span> <span class="red">الأحمر: فرق سالب (انخفاض محاسبي).</span> الفرق = الرصيد الجديد − الرصيد القديم، مع مراعاة اتجاه «له/عليه».</p><script>window.addEventListener('load',()=>{window.focus();window.print()},{once:true})</script></body></html>`)
+    printWindow.document.close()
+  }
+
+  const updatePdfPreviewRecord = (index: number, update: (record: CustomerBalance) => CustomerBalance) => {
+    setPdfPreview(current => current
+      ? { ...current, records: current.records.map((item, rowIndex) => rowIndex === index ? { ...item, record: update(item.record) } : item) }
+      : current)
+  }
+
+  const applyPdfPreview = () => {
+    if (!pdfPreview) return
+    const records = pdfPreview.records.map(item => item.record)
+    const customerNumbers = records.map(record => normalizeCustomerNumber(record.customerNumber))
+    if (customerNumbers.some(number => !number) || new Set(customerNumbers).size !== customerNumbers.length) {
+      setError("صحح أرقام الزبائن المفقودة أو المكررة في المعاينة قبل الحفظ.")
+      return
+    }
+    if (records.some(record => !record.name.trim() || !Number.isFinite(record.balance) || record.balance < 0)) {
+      setError("تحقق من الاسم والرصيد في كل صف من المعاينة قبل الحفظ.")
+      return
+    }
+    const existingByNumber = new Map((dataset?.records ?? []).map(record => [record.customerNumber, record]))
+    const recordsWithExistingDetails = records.map(record => {
+      const existing = existingByNumber.get(record.customerNumber)
+      return {
+        ...record,
+        duration: existing?.duration ?? record.duration,
+        invoiceAmount: existing?.invoiceAmount ?? record.invoiceAmount,
+        invoiceDate: existing?.invoiceDate ?? record.invoiceDate,
+        receiptAmount: existing?.receiptAmount ?? record.receiptAmount,
+        receiptDate: existing?.receiptDate ?? record.receiptDate,
+        phone: existing?.phone ?? record.phone,
+      }
+    })
+    applyImportedRecords(pdfPreview.fileName, recordsWithExistingDetails, pdfPreview.importedAt)
+    setPdfPreview(null)
+    setPdfProgress("")
+    setError("")
+  }
+
   const importFile = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0]
     if (!file) return
     setBusy(true)
     setError("")
     setNotice("")
+    setPdfPreview(null)
+    setPdfProgress("")
     try {
-      if (!/\.(xlsx|xls|xlsm|csv)$/i.test(file.name)) throw new Error("ارفع ملف Excel بصيغة XLSX أو XLS أو XLSM، أو ملف CSV.")
+      const importedAt = new Date().toISOString()
+      if (/\.pdf$/i.test(file.name)) {
+        const pdfRecords = await readCustomerBalancePdf(file, (status, progress) => {
+          setPdfProgress(`${status} ${progress}%`)
+        })
+        const records = pdfRecords.map(({ confidence, ...record }) => ({
+          record: {
+            ...record,
+            duration: 0,
+            invoiceAmount: 0,
+            invoiceDate: "",
+            receiptAmount: 0,
+            receiptDate: "",
+            phone: "",
+            note: emptyCustomerNote(),
+          },
+          confidence,
+        }))
+        setPdfPreview({
+          fileName: file.name,
+          importedAt,
+          records,
+        })
+        setNotice("تم استخراج بيانات PDF. راجع كل رقم ورصيد وصحح الأخطاء قبل تأكيد التحديث.")
+        return
+      }
+      if (!/\.(xlsx|xls|xlsm|csv)$/i.test(file.name)) throw new Error("ارفع ملف Excel بصيغة XLSX أو XLS أو XLSM أو CSV، أو ملف PDF.")
       const records = parseWorkbook(await file.arrayBuffer())
       if (!records.length) {
         throw new Error("لم يتم العثور على بيانات زبائن. تأكد من وجود ترويسة للأعمدة (رقم الزبون أو رقم الصفحة، البيان أو اسم الزبون، الرصيد، المدة، بيانات الفاتورة والسند، والجوال) داخل إحدى صفحات الملف.")
       }
-      const uniqueRecords = [...new Map(records.map(record => [record.customerNumber, record])).values()]
-      const importedAt = new Date().toISOString()
-      const merged = mergeCustomerRecords(dataset?.records ?? [], uniqueRecords, importedAt, missingCustomerPolicy)
-      const importedByNumber = new Map(uniqueRecords.map(record => [record.customerNumber, record]))
-      const refreshedBlocklist = blockedCustomers.map(blocked => {
-        const imported = importedByNumber.get(blocked.customerNumber)
-        return imported ? { ...blocked, name: imported.name, phone: imported.phone } : blocked
-      })
-      if (refreshedBlocklist.some((blocked, index) =>
-        blocked.name !== blockedCustomers[index]?.name || blocked.phone !== blockedCustomers[index]?.phone,
-      )) {
-        setBlockedCustomers(refreshedBlocklist)
-        setHasBlocklistChanges(true)
-      }
-      setDataset({ fileName: file.name, importedAt, records: merged.records })
-      setHasChanges(true)
-      setFilters(defaultFilters)
-      const missingCount = merged.records.filter(record => record.isInLatestStatement === false).length
-      setNotice(`تم تحديث ${merged.updated.toLocaleString("ar")} زبوناً وإضافة ${merged.added.toLocaleString("ar")} جديداً. ${missingCustomerPolicy === "keep_zero"
-        ? `تم إبقاء ${missingCount.toLocaleString("ar")} زبوناً غير ظاهر برصيد صفر.`
-        : `تم الاحتفاظ بسجلات ${missingCount.toLocaleString("ar")} زبوناً غير ظاهر دون عرضهم في الأرصدة الحالية.`}`)
+      applyImportedRecords(file.name, records, importedAt)
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "تعذرت معالجة ملف Excel.")
+      setError(cause instanceof Error ? cause.message : "تعذرت معالجة ملف الأرصدة.")
     } finally {
       setBusy(false)
+      setPdfProgress("")
       event.target.value = ""
     }
   }
 
   const clearDataset = async () => {
-    if (!dataset || !window.confirm("سيؤدي حذف الكشف إلى حذف بيانات الأرصدة وملاحظات واتفاقات الزبائن وسجل المقارنات المرتبط به نهائياً. ستبقى قائمة حظر التواصل وملاحظات منصة التذكيرات محفوظة. هل تريد المتابعة؟")) return
+    if (!dataset || !window.confirm("سيؤدي حذف الكشف إلى حذف بيانات الأرصدة وملاحظات واتفاقات الزبائن. سيبقى سجل فروقات تحديثات الأرصدة محفوظاً، كما ستبقى قائمة حظر التواصل وملاحظات منصة التذكيرات محفوظة. هل تريد المتابعة؟")) return
     setDataset(null)
+    setPdfPreview(null)
     setOpenCustomerNumber(null)
     setCustomerShortcutNumber(null)
     setStatementCustomerNumber(null)
@@ -3895,6 +4205,19 @@ export function CustomerBalances({
   const selectedRecords = (dataset?.records ?? []).filter(record => selectedCustomerNumbers.includes(record.customerNumber))
   const visibleCustomerNumbers = filteredRecords.slice(0, 1000).map(record => record.customerNumber)
   const allVisibleSelected = visibleCustomerNumbers.length > 0 && visibleCustomerNumbers.every(number => selectedCustomerNumbers.includes(number))
+  const pdfPreviewNumbers = useMemo(
+    () => new Set(pdfPreview?.records.map(item => normalizeCustomerNumber(item.record.customerNumber)) ?? []),
+    [pdfPreview],
+  )
+  const pdfPreviewDuplicateCount = pdfPreview ? pdfPreview.records.length - pdfPreviewNumbers.size : 0
+  const pdfPreviewMissingCount = useMemo(
+    () => (dataset?.records ?? []).filter(record => !pdfPreviewNumbers.has(record.customerNumber)).length,
+    [dataset?.records, pdfPreviewNumbers],
+  )
+  const pdfPreviewHasInvalidRecords = useMemo(
+    () => !!pdfPreview?.records.some(({ record }) => !normalizeCustomerNumber(record.customerNumber) || !record.name.trim() || !Number.isFinite(record.balance) || record.balance < 0),
+    [pdfPreview],
+  )
 
   if (!visible) return null
 
@@ -3904,24 +4227,57 @@ export function CustomerBalances({
         <header className="rounded-3xl bg-[#10243c] px-6 py-8 text-white shadow-xl sm:px-9">
           <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/5 px-3 py-1.5 text-xs text-cyan-100"><ShieldCheck className="h-3.5 w-3.5" />معالجة آمنة لبيانات الزبائن</div>
           <h1 className="text-2xl font-extrabold sm:text-3xl">أرصدة الزبائن</h1>
-          <p className="mt-3 max-w-3xl text-sm leading-7 text-slate-300">ارفع كشف Excel، وسيتم جمع بيانات الزبائن تلقائياً من أوراق الملف وصفحاته حتى مع تكرار الترويسة، ثم ابحث وفلتر النتائج واحفظها في Excel.</p>
+          <p className="mt-3 max-w-3xl text-sm leading-7 text-slate-300">ارفع كشف Excel أو PDF لتحديث أرصدة الزبائن برقم الزبون، وراجع نتائج OCR قبل حفظ أي تحديث من PDF.</p>
           <div className="mt-4 flex items-center gap-2 text-xs text-emerald-200"><ShieldCheck className="h-4 w-4" />{centralStorageEnabled ? "تُحفظ البيانات في مساحة حسابك" : "تُعالج البيانات وتُحفظ على هذا الجهاز"}</div>
         </header>
 
         {error && <div role="alert" className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /><span>{error}</span></div>}
+        {balanceHistoryError && <div role="alert" className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /><span>{balanceHistoryError}</span></div>}
         {notice && <div role="status" className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-800">{notice}</div>}
+        {busy && pdfProgress && <p role="status" className="rounded-xl border border-cyan-200 bg-cyan-50 p-3 text-xs text-cyan-900">{pdfProgress}</p>}
+
+        {pdfPreview && <section aria-labelledby="pdf-preview-title" className="space-y-4 rounded-2xl border border-amber-300 bg-amber-50 p-4 sm:p-5">
+          <div>
+            <h2 id="pdf-preview-title" className="font-bold text-amber-950">معاينة أرصدة PDF قبل الحفظ</h2>
+            <p className="mt-1 text-xs leading-6 text-amber-900">الملف: {pdfPreview.fileName} · استخرجنا {pdfPreview.records.length.toLocaleString("ar")} سجلاً. راجع الأرقام والأسماء؛ لا تتغير الأرصدة إلا بعد الضغط على «تأكيد التحديث».</p>
+            <p className="mt-1 text-xs leading-6 text-amber-900">{pdfPreviewMissingCount.toLocaleString("ar")} زبوناً محفوظاً غير موجود في هذا الكشف. {missingCustomerPolicy === "keep_zero" ? "وفق الإعداد الحالي سيصبح رصيدهم صفراً عند التأكيد." : "ستبقى سجلاتهم محفوظة دون عرضها ضمن الأرصدة الحالية."}</p>
+            {!!pdfPreviewDuplicateCount && <p role="alert" className="mt-2 text-xs font-semibold text-rose-800">هناك {pdfPreviewDuplicateCount.toLocaleString("ar")} رقم زبون مكرر؛ صححه في المعاينة قبل الحفظ.</p>}
+            {!!pdfPreview.records.filter(item => item.confidence < 70).length && <p className="mt-2 text-xs font-semibold text-rose-800">توجد كلمات منخفضة الثقة في OCR؛ صححها يدوياً قبل الحفظ. قد يخطئ OCR في الأرقام العربية.</p>}
+          </div>
+          <div className="max-h-[420px] overflow-auto rounded-xl border border-amber-200 bg-white">
+            <table className="w-full min-w-[680px] border-collapse text-right text-xs">
+              <thead className="sticky top-0 bg-slate-100"><tr>{["رقم الزبون", "الاسم / البيان", "الرصيد", "الجهة", "ثقة القراءة"].map(label => <th key={label} className="px-3 py-2">{label}</th>)}</tr></thead>
+              <tbody>{pdfPreview.records.map(({ record, confidence }, index) => <tr key={`${record.customerNumber}-${index}`} className="border-t border-slate-100">
+                <td className="px-2 py-1.5"><input aria-label={`رقم الزبون في الصف ${index + 1}`} value={record.customerNumber} onChange={event => updatePdfPreviewRecord(index, current => ({ ...current, customerNumber: event.target.value }))} className="w-28 rounded border border-slate-200 px-2 py-1 font-mono" dir="ltr" /></td>
+                <td className="px-2 py-1.5"><input aria-label={`اسم الزبون في الصف ${index + 1}`} value={record.name} onChange={event => updatePdfPreviewRecord(index, current => ({ ...current, name: event.target.value }))} className="w-56 rounded border border-slate-200 px-2 py-1" /></td>
+                <td className="px-2 py-1.5"><input aria-label={`الرصيد في الصف ${index + 1}`} type="number" min="0" step="0.01" value={record.balance} onChange={event => updatePdfPreviewRecord(index, current => ({ ...current, balance: Number(event.target.value) }))} className="w-32 rounded border border-slate-200 px-2 py-1 font-mono" dir="ltr" /></td>
+                <td className="px-2 py-1.5"><select aria-label={`جهة الرصيد في الصف ${index + 1}`} value={record.balanceDirection} onChange={event => {
+                  const direction = event.target.value
+                  if (direction === "receivable" || direction === "payable" || direction === "unspecified") {
+                    updatePdfPreviewRecord(index, current => ({ ...current, balanceDirection: direction }))
+                  }
+                }} className="rounded border border-slate-200 bg-white px-2 py-1"><option value="receivable">مستحق لنا</option><option value="payable">لصالح الزبون</option><option value="unspecified">غير محدد</option></select></td>
+                <td className={`px-3 py-1.5 font-mono ${confidence < 70 ? "font-bold text-rose-700" : "text-slate-600"}`} dir="ltr">{Math.round(confidence)}%</td>
+              </tr>)}</tbody>
+            </table>
+          </div>
+          <div className="flex flex-wrap justify-end gap-2">
+            <button type="button" onClick={() => { setPdfPreview(null); setError(""); setNotice("") }} className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700">إلغاء</button>
+            <button type="button" disabled={busy || !pdfPreview.records.length || pdfPreviewDuplicateCount > 0 || pdfPreviewHasInvalidRecords} onClick={applyPdfPreview} className="rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">تأكيد تحديث الأرصدة</button>
+          </div>
+        </section>}
 
         <section className="rounded-3xl border border-slate-200 bg-white p-5 shadow-sm sm:p-7">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div>
               <h2 className="text-base font-bold">ملف أرصدة الزبائن</h2>
-              <p className="mt-1 text-xs leading-6 text-slate-500">يدعم XLSX وXLS وXLSM وCSV. يحدّث الكشف الجديد أرصدة الزبائن برقم الزبون ويضيف الجدد مع الحفاظ على الملاحظات، حتى إن لم يظهر بعض الزبائن في ملف التحديث.</p>
+              <p className="mt-1 text-xs leading-6 text-slate-500">يدعم XLSX وXLS وXLSM وCSV وPDF. يحدّث الكشف الجديد أرصدة الزبائن برقم الزبون ويحافظ على الملاحظات. تظهر معاينة إلزامية لـPDF قبل الحفظ.</p>
             </div>
             <div className="flex flex-wrap gap-2">
-              <input ref={inputRef} type="file" accept=".xlsx,.xls,.xlsm,.csv" className="hidden" onChange={event => void importFile(event)} />
+              <input ref={inputRef} type="file" accept=".xlsx,.xls,.xlsm,.csv,.pdf,application/pdf" className="hidden" onChange={event => void importFile(event)} />
               <input ref={statementFileInputRef} type="file" accept=".xlsx,.xls,.xlsm" className="hidden" onChange={chooseStatementFile} />
               <button type="button" disabled={busy || !ready || loadedStorageKey !== storageKey || !missingCustomerPolicyReady} onClick={() => inputRef.current?.click()} className="inline-flex items-center gap-2 rounded-xl bg-[#10243c] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#193653] disabled:opacity-50">
-                {busy ? <FileSpreadsheet className="h-4 w-4 animate-pulse" /> : <Upload className="h-4 w-4" />}{busy ? "جارٍ تحليل الملف..." : dataset ? "تحديث من ملف Excel" : "رفع ملف Excel"}
+                {busy ? <FileSpreadsheet className="h-4 w-4 animate-pulse" /> : <Upload className="h-4 w-4" />}{busy ? "جارٍ تحليل الملف..." : dataset ? "تحديث من Excel أو PDF" : "رفع Excel أو PDF"}
               </button>
               {dataset && <button type="button" onClick={clearDataset} className="inline-flex items-center gap-2 rounded-xl border border-rose-200 px-3 py-2.5 text-sm font-semibold text-rose-700 hover:bg-rose-50"><Trash2 className="h-4 w-4" />حذف البيانات</button>}
             </div>
@@ -4090,7 +4446,10 @@ export function CustomerBalances({
           </section>
 
           <section className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
-            <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4"><h2 className="text-sm font-bold">قائمة الزبائن</h2><span className="text-xs text-slate-500">{filteredRecords.length.toLocaleString("ar")} نتيجة</span></div>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-4">
+              <button type="button" onClick={() => { setCustomerDirectoryQuery(""); setCustomerDirectoryOpen(true) }} disabled={!dataset?.records.length} aria-haspopup="dialog" className="inline-flex items-center gap-2 text-sm font-bold text-cyan-950 hover:text-cyan-700 disabled:cursor-not-allowed disabled:opacity-50"><Users className="h-4 w-4" />قائمة الزبائن</button>
+              <span className="text-xs text-slate-500">{filteredRecords.length.toLocaleString("ar")} نتيجة حسب الفلاتر · {dataset.records.length.toLocaleString("ar")} في القائمة الكاملة</span>
+            </div>
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-slate-50 px-4 py-3">
               <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700"><input type="checkbox" checked={allVisibleSelected} onChange={event => setSelectedCustomerNumbers(current => event.target.checked
                 ? [...new Set([...current, ...visibleCustomerNumbers])]
@@ -4231,6 +4590,82 @@ export function CustomerBalances({
             {filteredRecords.length > 1000 && <p className="border-t border-slate-100 px-4 py-3 text-xs text-slate-500">يتم عرض أول 1,000 نتيجة لتسهيل التصفح. صدّر إلى Excel لتنزيل جميع النتائج المطابقة.</p>}
           </section>
         </>}
+
+        {customerDirectoryOpen && dataset && <div role="dialog" aria-modal="true" aria-labelledby="customer-directory-title" onClick={event => { if (event.target === event.currentTarget) setCustomerDirectoryOpen(false) }} className="fixed inset-0 z-[75] flex items-center justify-center bg-slate-950/60 p-2 sm:p-5">
+          <section dir="rtl" className="flex max-h-[96vh] w-full max-w-7xl flex-col overflow-hidden rounded-2xl bg-slate-50 shadow-2xl sm:max-h-[92vh]">
+            <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-4 sm:px-6">
+              <div><h2 id="customer-directory-title" className="text-lg font-extrabold text-slate-900">قائمة الزبائن الكاملة</h2><p className="mt-1 text-xs text-slate-500">مرتبة حسب رقم الزبون · {dataset.records.length.toLocaleString("ar")} زبون</p></div>
+              <button type="button" onClick={() => setCustomerDirectoryOpen(false)} aria-label="إغلاق قائمة الزبائن" title="إغلاق" className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-900"><X className="h-5 w-5" /></button>
+              <label className="relative w-full sm:max-w-sm"><Search className="absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" /><input autoFocus type="search" value={customerDirectoryQuery} onChange={event => setCustomerDirectoryQuery(event.target.value)} placeholder="ابحث بالاسم أو الرقم أو الهاتف..." aria-label="البحث في قائمة الزبائن" className="w-full rounded-lg border border-slate-200 bg-slate-50 py-2.5 pr-9 pl-3 text-sm outline-none focus:border-cyan-600 focus:ring-2 focus:ring-cyan-100" /></label>
+            </header>
+            <div className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-5">
+              <p className="mb-3 text-xs text-slate-500">عرض {customerDirectoryRecords.length.toLocaleString("ar")} من {dataset.records.length.toLocaleString("ar")} زبون. افتح سجل أي زبون لعرض بياناته واتفاقاته كاملة.</p>
+              <div className="space-y-2">
+                {customerDirectoryRecords.map(record => {
+                  const agreements = [...(record.note.agreements ?? [])].sort((left, right) => right.startedAt.localeCompare(left.startedAt))
+                  const activeAgreements = agreements.filter(agreement => agreement.status === "active").length
+                  const directionLabel = record.balanceDirection === "receivable" ? "مستحق لنا" : record.balanceDirection === "payable" ? "مستحق للزبون" : "غير محدد"
+                  const frequencyLabel = (frequency: AgreementFrequency) => frequency === "weekly" ? "أسبوعياً" : frequency === "monthly" ? "شهرياً" : frequency === "bimonthly" ? "كل شهرين" : frequency === "flexible" ? "حسب التواصل" : "مرة واحدة"
+                  const statusLabel = (status: AgreementStatus) => status === "active" ? "قيد التنفيذ" : status === "completed" ? "مكتمل" : "مرفوض"
+                  const outcomeLabel = (outcome?: AgreementCheckOutcome) => outcome === "paid" ? "دفع كامل" : outcome === "partial" ? "دفع جزئي" : outcome === "unpaid" ? "لم يسدد" : outcome === "ignored" ? "تم التجاهل" : "بانتظار المراجعة"
+                  const direction = (value: CustomerBalance["balanceDirection"]) => value === "receivable" ? "مستحق لنا" : value === "payable" ? "مستحق للزبون" : "غير محدد"
+                  const timestamp = (value?: string) => value ? new Date(value).toLocaleString("ar") : "—"
+                  return <details key={record.customerNumber} className="group overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+                    <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 hover:bg-cyan-50/50 [&::-webkit-details-marker]:hidden">
+                      <span className="min-w-24 text-xs font-bold text-slate-500">#{record.customerNumber}</span>
+                      <span className="min-w-40 flex-1 text-sm font-bold text-slate-900">{record.name || "بدون اسم"}</span>
+                      <span className={`text-sm font-extrabold tabular-nums ${record.balanceDirection === "receivable" ? "text-rose-700" : record.balanceDirection === "payable" ? "text-emerald-700" : "text-slate-700"}`}>{formatAmount(record.balance)} <span className="text-[10px] font-semibold">{directionLabel}</span></span>
+                      <span className="text-xs text-slate-500">{agreements.length.toLocaleString("ar")} اتفاق · {activeAgreements.toLocaleString("ar")} نشط</span>
+                      <ChevronDown className="h-4 w-4 text-slate-400 transition-transform group-open:rotate-180" />
+                    </summary>
+                    <div className="border-t border-slate-100 bg-slate-50/70 p-3 sm:p-4">
+                      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                        {[
+                          ["رقم الزبون", record.customerNumber], ["اسم الزبون", record.name], ["رقم الجوال", record.phone || "—"],
+                          ["الرصيد الحالي", `${formatAmount(record.balance)} · ${directionLabel}`], ["مدة الرصيد", `${record.duration.toLocaleString("ar")} يوم`],
+                          ["آخر فاتورة", `${formatAmount(record.invoiceAmount)} · ${formatDate(record.invoiceDate)}`], ["آخر سند قبض", `${formatAmount(record.receiptAmount)} · ${formatDate(record.receiptDate)}`],
+                          ["التصنيف اليدوي", paymentClassificationLabel(record.paymentClassification)], ["الظهور في آخر كشف", record.isInLatestStatement === false ? "غير ظاهر" : "ظاهر"],
+                          ["مرات الظهور المسجلة", (record.statementAppearances ?? 1).toLocaleString("ar")], ["آخر ظهور بالكشف", record.lastSeenInStatementAt ? new Date(record.lastSeenInStatementAt).toLocaleDateString("ar") : "—"],
+                          ["الرصيد في آخر كشف فعلي", `${formatAmount(record.lastStatementBalance ?? record.balance)} · ${direction(record.lastStatementDirection ?? record.balanceDirection)}`],
+                          ["أول رصيد مسجل", record.firstStatementBalance === undefined ? "—" : `${formatAmount(record.firstStatementBalance)} · ${direction(record.firstStatementDirection ?? "unspecified")}`],
+                          ["تاريخ أول كشف", record.firstStatementAt ? new Date(record.firstStatementAt).toLocaleDateString("ar") : "—"],
+                          ["آخر تحديث للرصيد", timestamp(record.balanceUpdatedAt)],
+                        ].map(([label, value]) => <div key={label} className="rounded-lg border border-slate-200 bg-white px-3 py-2"><p className="text-[10px] font-semibold text-slate-500">{label}</p><p className="mt-1 break-words text-xs font-semibold text-slate-800">{value}</p></div>)}
+                      </div>
+                      <section className="mt-3 rounded-lg border border-slate-200 bg-white p-3">
+                        <h3 className="text-xs font-bold text-slate-800">الملاحظات والاتفاقات</h3>
+                        <p className="mt-2 whitespace-pre-wrap text-xs leading-6 text-slate-700">{record.note.agreement || "لا يوجد ملخص اتفاق حالي."}</p>
+                        {record.note.agreementStartedAt && <p className="mt-1 text-[10px] text-slate-500">تاريخ الاتفاق الحالي: {timestamp(record.note.agreementStartedAt)}</p>}
+                        {!!record.note.actions.length && <div className="mt-3 space-y-2"><h4 className="text-[11px] font-bold text-slate-700">بنود المتابعة</h4>{record.note.actions.map((action, index) => <div key={action.id} className="rounded-md bg-slate-50 px-3 py-2 text-xs"><p className="font-semibold text-slate-800">{(index + 1).toLocaleString("ar")}. {action.description || "بند دون وصف"}</p><p className="mt-1 text-[10px] text-slate-500">الموعد: {formatDate(action.dueDate)} · الحالة: {action.status === "completed" || action.completed ? "تم التنفيذ" : action.status === "failed" ? `لم ينفذ${action.failureReason ? ` · ${action.failureReason}` : ""}` : "قيد المتابعة"}{action.reminderDates?.length ? ` · التذكير: ${action.reminderDates.map(reminder => formatDate(reminder.date)).join("، ")}` : action.reminderDate ? ` · التذكير: ${formatDate(action.reminderDate)}` : ""}</p></div>)}</div>}
+                        {!!record.note.agreementHistory?.length && <div className="mt-3 space-y-2"><h4 className="text-[11px] font-bold text-slate-700">ملخصات الاتفاق السابقة</h4>{[...record.note.agreementHistory].reverse().map(summary => <article key={summary.id} className="rounded-md border border-slate-100 px-3 py-2"><p className="whitespace-pre-wrap text-xs text-slate-700">{summary.agreement}</p><p className="mt-1 text-[10px] text-slate-500">بدأ: {timestamp(summary.startedAt)} · أُغلق: {timestamp(summary.closedAt)}</p>{summary.actions.map(action => <p key={action.id} className="mt-1 text-[10px] text-slate-600">{action.description} · {action.status === "completed" || action.completed ? "تم التنفيذ" : action.status === "failed" ? "لم ينفذ" : "قيد المتابعة"}</p>)}</article>)}</div>}
+                      </section>
+                      <section className="mt-3 space-y-2">
+                        <h3 className="text-xs font-bold text-slate-800">سجل الاتفاقات ({agreements.length.toLocaleString("ar")})</h3>
+                        {agreements.map(agreement => <details key={agreement.id} className="rounded-lg border border-cyan-100 bg-white">
+                          <summary className="flex cursor-pointer list-none flex-wrap items-center gap-2 px-3 py-2.5 text-xs [&::-webkit-details-marker]:hidden"><span className={`rounded-full px-2 py-1 text-[10px] font-bold ${agreement.status === "active" ? "bg-emerald-100 text-emerald-800" : agreement.status === "completed" ? "bg-cyan-100 text-cyan-800" : "bg-rose-100 text-rose-800"}`}>{statusLabel(agreement.status)}</span><span className="min-w-36 flex-1 font-semibold text-slate-800">{agreement.description || "اتفاق دون وصف"}</span><span className="text-slate-500">{agreement.installmentAmount === null ? "مبلغ غير محدد" : `${formatAmount(agreement.installmentAmount)} · ${frequencyLabel(agreement.frequency)}`}</span><ChevronDown className="h-3.5 w-3.5 text-slate-400" /></summary>
+                          <div className="border-t border-cyan-50 p-3">
+                            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                              {[["تاريخ الاتفاق", timestamp(agreement.startedAt)], ["الرصيد عند الاتفاق", `${formatAmount(agreement.initialBalance)} · ${direction(agreement.balanceDirection)}`], ["الدفعة المتبقية", formatAmount(agreement.outstandingInstallment)], ["موعد الدفعة التالية", formatDate(agreement.nextPaymentDate)], ["فترة الاستحقاق", `${formatDate(agreement.dueDateFrom ?? agreement.nextPaymentDate)} – ${formatDate(agreement.dueDateTo ?? "")}`], ["مواعيد التذكير", agreement.reminders?.map(reminder => formatDate(reminder.date)).join("، ") || "—"], ["تاريخ الإغلاق", timestamp(agreement.closedAt)], ["نتيجة الإغلاق", outcomeLabel(agreement.closureOutcome)], ["المبلغ المسدد عند الإغلاق", agreement.closurePaidAmount === undefined ? "—" : formatAmount(agreement.closurePaidAmount)], ["الرصيد عند الإغلاق", agreement.closureBalance === undefined ? "—" : `${formatAmount(agreement.closureBalance)} · ${direction(agreement.closureBalanceDirection ?? "unspecified")}`]].map(([label, value]) => <div key={label} className="rounded-md bg-slate-50 px-2.5 py-2"><p className="text-[10px] text-slate-500">{label}</p><p className="mt-1 text-[11px] font-semibold text-slate-700">{value}</p></div>)}
+                            </div>
+                            {!!agreement.checks.length && <div className="mt-3 space-y-2"><h4 className="text-[11px] font-bold text-slate-700">مراجعات الدفعات</h4>{agreement.checks.map(check => <div key={check.id} className="rounded-md border border-slate-100 px-3 py-2 text-[10px] leading-5 text-slate-600"><p className="font-semibold text-slate-800">{timestamp(check.checkedAt)} · {outcomeLabel(check.outcome)}</p><p>الرصيد: {formatAmount(check.previousBalance)} ({direction(check.previousDirection)}) ← {formatAmount(check.newBalance)} ({direction(check.newDirection)})</p><p>المتوقع: {formatAmount(check.expectedPayment)} · المستنتج سداده: {formatAmount(check.inferredPaid)}{check.actualPaid !== undefined ? ` · المسدد فعلياً: ${formatAmount(check.actualPaid)}` : ""}{check.waivedAmount ? ` · المعفى: ${formatAmount(check.waivedAmount)}` : ""}</p>{check.note && <p>ملاحظة: {check.note}</p>}</div>)}</div>}
+                            {!!agreement.balanceSnapshots?.length && <div className="mt-3"><h4 className="text-[11px] font-bold text-slate-700">تاريخ الأرصدة</h4><div className="mt-1 flex flex-wrap gap-2">{agreement.balanceSnapshots.map(snapshot => <span key={snapshot.capturedAt} className="rounded-md bg-slate-50 px-2 py-1 text-[10px] text-slate-600">{timestamp(snapshot.capturedAt)} · {formatAmount(snapshot.balance)} · {direction(snapshot.direction)}</span>)}</div></div>}
+                            {!!agreement.closureHistory?.length && <div className="mt-3"><h4 className="text-[11px] font-bold text-slate-700">سجل الإغلاق</h4>{agreement.closureHistory.map(closure => <p key={closure.id} className="mt-1 text-[10px] text-slate-600">{timestamp(closure.closedAt)} · {outcomeLabel(closure.outcome)} · المسدد {formatAmount(closure.paidAmount)} · الرصيد {formatAmount(closure.balance)} ({direction(closure.balanceDirection)})</p>)}</div>}
+                          </div>
+                        </details>)}
+                        {!agreements.length && <p className="rounded-lg bg-white px-3 py-4 text-center text-xs text-slate-500">لا توجد اتفاقات مسجلة.</p>}
+                      </section>
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        <button type="button" onClick={() => startStatementUpload(record, "message")} disabled={!whatsappUrl(record.phone) || loadedMessageTemplateKey !== storageKey} title={!whatsappUrl(record.phone) ? "لا يوجد رقم واتساب صالح لهذا الزبون" : "إرسال رسالة عبر واتساب"} className="inline-flex items-center gap-2 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-45"><MessageCircle className="h-4 w-4" />مراسلة عبر واتساب</button>
+                        <button type="button" onClick={() => setOpenCustomerNumber(record.customerNumber)} className="rounded-lg border border-cyan-200 bg-white px-3 py-2 text-xs font-semibold text-cyan-800 hover:bg-cyan-50">فتح ملف الاتفاقات الكامل</button>
+                      </div>
+                    </div>
+                  </details>
+                })}
+                {!customerDirectoryRecords.length && <p className="rounded-xl border border-dashed border-slate-300 bg-white px-4 py-12 text-center text-sm text-slate-500">لا توجد نتائج مطابقة للبحث.</p>}
+              </div>
+            </div>
+          </section>
+        </div>}
 
         {bulkAudienceOpen && <div role="dialog" aria-modal="true" aria-labelledby="bulk-message-title" className="fixed inset-0 z-[100] flex items-center justify-center overflow-y-auto bg-slate-950/60 p-4">
           <section dir="rtl" className="my-auto max-h-[90vh] w-full max-w-xl space-y-4 overflow-y-auto rounded-2xl bg-white p-5 shadow-2xl">
@@ -4492,10 +4927,12 @@ export function CustomerBalances({
                   setBlockedContactAction(null)
                 }} className="rounded-lg bg-rose-700 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-800">متابعة وإنشاء صورة الرصيد</button>
                 : <p className="text-xs text-rose-700">لا يوجد كشف محفوظ لهذا الزبون لإنشاء صورة الرصيد.</p>
-              : blockedContactAction === "statement"
+              : blockedContactAction === "statement" || blockedContactAction === "message"
               ? <button type="button" onClick={() => {
                 setStatementCustomerNumber(blockedContact.customerNumber)
-                setStatementMode("both")
+                setStatementMode(blockedContactAction === "message" ? "message" : "both")
+                setStatementMessageType(blockedContactRecord && activeWeeklyAgreement(blockedContactRecord) ? "weekly_installment" : "statement")
+                setWeeklyInstallmentAmountInput(String(blockedContactRecord ? weeklyInstallmentAmount(blockedContactRecord) ?? "" : ""))
                 setStatementFile(null)
                 setStatementShareError("")
                 setBlockedContactNumber(null)
@@ -4522,6 +4959,72 @@ export function CustomerBalances({
           <p className="mx-auto mt-2 max-w-xl text-sm leading-7 text-slate-500">يعثر النظام على صف العناوين داخل كل ورقة، ويتجاهل العناوين والصفوف الفارغة، ويدمج سجلات الصفحات في قائمة واحدة.</p>
         </section>}
       </div>
+      {balanceHistoryOpen && <div role="dialog" aria-modal="true" aria-labelledby="balance-history-title" className="fixed inset-0 z-[96] flex items-center justify-center overflow-y-auto bg-slate-950/60 p-3 sm:p-5">
+        <section className="my-auto flex max-h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-3xl bg-white shadow-2xl">
+          <header className="flex items-start justify-between gap-4 border-b border-slate-100 p-5 sm:p-6">
+            <div>
+              <h2 id="balance-history-title" className="text-xl font-extrabold text-slate-900">سجل فروقات أرصدة الزبائن</h2>
+              <p className="mt-1 text-sm text-slate-500">التغييرات محفوظة ويمكن الرجوع إليها أو تنزيلها في أي وقت.</p>
+            </div>
+            <button type="button" onClick={() => setBalanceHistoryOpen(false)} aria-label="إغلاق سجل الفروقات" className="rounded-lg p-2 text-slate-500 hover:bg-slate-100"><X className="h-5 w-5" /></button>
+          </header>
+          {balanceHistoryError && <p role="alert" className="mx-5 mt-4 rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">{balanceHistoryError}</p>}
+          {!balanceHistory.length
+            ? <p className="p-8 text-center text-sm text-slate-500">لا يوجد سجل تحديثات محفوظ حتى الآن.</p>
+            : <div className="grid min-h-0 flex-1 gap-4 overflow-y-auto p-4 sm:grid-cols-[260px_minmax(0,1fr)] sm:p-5">
+              <nav aria-label="عمليات تحديث الأرصدة" className="max-h-52 space-y-2 overflow-y-auto sm:max-h-none">
+                {balanceHistory.map(update => <button key={update.id} type="button" onClick={() => setSelectedBalanceUpdateId(update.id)} className={`w-full rounded-xl border p-3 text-right transition-colors ${selectedBalanceUpdate?.id === update.id ? "border-cyan-500 bg-cyan-50" : "border-slate-200 hover:bg-slate-50"}`}>
+                  <span className="block truncate text-sm font-bold text-slate-800">{update.fileName}</span>
+                  <span className="mt-1 block text-xs text-slate-500">{new Date(update.importedAt).toLocaleString("ar")}</span>
+                  <span className="mt-1 block text-xs font-semibold text-cyan-800">{update.changes.length.toLocaleString("ar")} فرق</span>
+                </button>)}
+              </nav>
+              {selectedBalanceUpdate && <section className="min-w-0 space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3 rounded-2xl bg-gradient-to-l from-cyan-50 to-slate-50 p-4">
+                  <div className="min-w-0">
+                    <h3 className="truncate font-bold text-slate-900">{selectedBalanceUpdate.fileName}</h3>
+                    <p className="mt-1 text-xs text-slate-500">تاريخ التحديث: {new Date(selectedBalanceUpdate.importedAt).toLocaleString("ar")}</p>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap gap-2">
+                    <button type="button" onClick={() => exportBalanceUpdate(selectedBalanceUpdate)} className="inline-flex items-center gap-2 rounded-xl bg-emerald-700 px-3 py-2 text-sm font-semibold text-white hover:bg-emerald-800">
+                      <FileSpreadsheet className="h-4 w-4" />تنزيل Excel
+                    </button>
+                    <button type="button" onClick={() => exportBalanceUpdatePdf(selectedBalanceUpdate)} className="inline-flex items-center gap-2 rounded-xl bg-rose-700 px-3 py-2 text-sm font-semibold text-white hover:bg-rose-800">
+                      <Download className="h-4 w-4" />كشف PDF ملون
+                    </button>
+                  </div>
+                  <div className="grid w-full grid-cols-2 gap-2 text-center sm:grid-cols-4">
+                    <div className="rounded-xl bg-white p-2"><span className="block text-lg font-extrabold text-slate-900">{selectedBalanceUpdate.changes.length.toLocaleString("ar")}</span><span className="text-[11px] text-slate-500">إجمالي الفروقات</span></div>
+                    <div className="rounded-xl bg-white p-2"><span className="block text-lg font-extrabold text-emerald-700">{selectedBalanceUpdate.changes.filter(change => change.status === "added").length.toLocaleString("ar")}</span><span className="text-[11px] text-slate-500">زبائن جدد</span></div>
+                    <div className="rounded-xl bg-white p-2"><span className="block text-lg font-extrabold text-amber-700">{selectedBalanceUpdate.changes.filter(change => change.status === "changed").length.toLocaleString("ar")}</span><span className="text-[11px] text-slate-500">أرصدة متغيرة</span></div>
+                    <div className="rounded-xl bg-white p-2"><span className="block text-lg font-extrabold text-slate-600">{selectedBalanceUpdate.changes.filter(change => change.status === "missing").length.toLocaleString("ar")}</span><span className="text-[11px] text-slate-500">غير موجودين بالكشف</span></div>
+                  </div>
+                  <p className="w-full text-[11px] text-slate-500">الفرق = الرصيد الجديد − القديم محاسبياً؛ الموجب زيادة «له» والسالب زيادة «عليه» أو انخفاض الرصيد.</p>
+                </div>
+                <div className="max-h-[45vh] overflow-auto rounded-xl border border-slate-200">
+                  <table className="w-full min-w-[820px] border-collapse text-right text-xs">
+                    <thead className="sticky top-0 bg-slate-100 text-slate-700"><tr>
+                      <th className="p-3">رقم الزبون</th><th className="p-3">الاسم</th><th className="p-3">الرصيد القديم</th><th className="p-3">الرصيد الجديد</th><th className="p-3">الفرق</th><th className="p-3">الحالة</th>
+                    </tr></thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {selectedBalanceUpdate.changes.map(change => <tr key={change.customerNumber} className="hover:bg-slate-50">
+                        <td className="p-3 font-semibold" dir="ltr">{change.customerNumber}</td>
+                        <td className="p-3">{change.name}</td>
+                        <td className="p-3">{change.oldBalance === null ? "—" : `${formatAmount(change.oldBalance)} ${change.oldDirection === "receivable" ? "له" : change.oldDirection === "payable" ? "عليه" : ""}`}</td>
+                        <td className="p-3">{change.newBalance === null ? "غير موجود" : `${formatAmount(change.newBalance)} ${change.newDirection === "receivable" ? "له" : change.newDirection === "payable" ? "عليه" : ""}`}</td>
+                        <td className={`p-3 font-bold ${change.difference === null ? "text-slate-500" : change.difference < 0 ? "text-rose-700" : change.difference > 0 ? "text-emerald-700" : "text-slate-600"}`}>
+                          {change.difference === null ? "—" : `${change.difference > 0 ? "+" : ""}${formatAmount(change.difference)}`}
+                        </td>
+                        <td className="p-3">{change.status === "added" ? "زبون جديد" : change.status === "missing" ? "غير موجود في الكشف الجديد" : "تغير الرصيد"}</td>
+                      </tr>)}
+                      {!selectedBalanceUpdate.changes.length && <tr><td colSpan={6} className="p-8 text-center text-slate-500">لم تتغير الأرصدة في هذا التحديث.</td></tr>}
+                    </tbody>
+                  </table>
+                </div>
+              </section>}
+            </div>}
+        </section>
+      </div>}
       {reportOpen && <div role="dialog" aria-modal="true" aria-labelledby="customer-reports-title" className="fixed inset-0 z-[95] flex items-center justify-center overflow-y-auto bg-slate-950/55 p-4">
         <section className="my-auto w-full max-w-2xl space-y-5 rounded-3xl bg-white p-5 shadow-2xl sm:p-7">
           <header className="flex items-start justify-between gap-4">

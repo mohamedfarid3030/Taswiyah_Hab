@@ -1,8 +1,8 @@
 "use client"
 
-import { useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import QRCode from "qrcode"
-import { ArrowRightLeft, CalendarDays, Check, Copy, Download, Link, Printer, RefreshCw, Shield, ShieldCheck, Users } from "lucide-react"
+import { ArrowRightLeft, CalendarDays, Check, Copy, Download, Link, Printer, RefreshCw, Shield, ShieldCheck, Trash2, Users } from "lucide-react"
 import { centralStorageEnabled, centralStorageGet, centralStorageSet } from "../lib/central-storage"
 
 type Employee = { id: string; employeeNumber: string; name: string; dailyRate: number; customerNumber: string; phone: string }
@@ -11,6 +11,7 @@ type PayrollSheet = { id: string; name: string; periodFrom: string; periodTo: st
 type PayrollData = { employees: Employee[]; sheets: PayrollSheet[] }
 type StaffPin = { employeeId: string; employeeNumber: string; pinConfigured: boolean }
 type Punch = { id: string; employeeId: string; employeeNumber: string; employeeName: string; action: "in" | "out"; timestamp: string; date: string; time: string }
+type RecordEmployee = { id: string; employeeNumber: string; name: string }
 type Summary = { employeeId: string; employeeNumber: string; name: string; hours: number; workedDays: number; calculatedDays: number }
 type DailyAttendance = { employeeId: string; employeeNumber: string; name: string; date: string; arrival: string; departure: string; hours: number }
 type DayPolicy = "hours" | "full_day"
@@ -19,8 +20,14 @@ const EMPTY_PAYROLL: PayrollData = { employees: [], sheets: [] }
 const INPUT_CLASS = "w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm outline-none focus:border-cyan-700 focus:ring-2 focus:ring-cyan-100"
 
 function localDateValue() {
-  const now = new Date()
-  return new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 10)
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Gaza",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date())
+  const get = (type: string) => parts.find(part => part.type === type)?.value ?? ""
+  return `${get("year")}-${get("month")}-${get("day")}`
 }
 
 function firstDayOfMonth(value: string) {
@@ -50,6 +57,7 @@ export function AttendanceManagement({ username, onNavigateToPayroll }: { userna
   const payrollKey = `employee_payroll:${normalized}`
   const [payroll, setPayroll] = useState<PayrollData>(EMPTY_PAYROLL)
   const [staffPins, setStaffPins] = useState<StaffPin[]>([])
+  const [recordEmployees, setRecordEmployees] = useState<RecordEmployee[]>([])
   const [pinDrafts, setPinDrafts] = useState<Record<string, string>>({})
   const [clearPins, setClearPins] = useState<Record<string, boolean>>({})
   const [linkToken, setLinkToken] = useState("")
@@ -57,9 +65,12 @@ export function AttendanceManagement({ username, onNavigateToPayroll }: { userna
   const [fromDate, setFromDate] = useState(firstDayOfMonth(localDateValue()))
   const [toDate, setToDate] = useState(localDateValue())
   const [punches, setPunches] = useState<Punch[]>([])
+  const [reportLoading, setReportLoading] = useState(false)
+  const initialReportRequested = useRef(false)
   const [policy, setPolicy] = useState<DayPolicy>("hours")
   const [dayOverrides, setDayOverrides] = useState<Record<string, string>>({})
   const [selectedSheetId, setSelectedSheetId] = useState("")
+  const [resetEmployeeId, setResetEmployeeId] = useState("")
   const [ready, setReady] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
@@ -76,16 +87,18 @@ export function AttendanceManagement({ username, onNavigateToPayroll }: { userna
         return
       }
       try {
-        const [payrollData, kioskResponse, staffResponse] = await Promise.all([
+        const [payrollData, kioskResponse, staffResponse, recordEmployeeResponse] = await Promise.all([
           centralStorageGet<PayrollData>(payrollKey),
           fetch("/api/attendance/admin/kiosk", { credentials: "include" }).then(response => responseJson<{ token: string | null }>(response)),
           fetch("/api/attendance/admin/staff", { credentials: "include" }).then(response => responseJson<{ employees: StaffPin[] }>(response)),
+          fetch("/api/attendance/admin/records/employees", { credentials: "include" }).then(response => responseJson<{ employees: RecordEmployee[] }>(response)),
         ])
         const validPayroll = payrollData && Array.isArray(payrollData.employees) && Array.isArray(payrollData.sheets) ? payrollData : EMPTY_PAYROLL
         if (active) {
           setPayroll(validPayroll)
           setLinkToken(kioskResponse.token ?? "")
           setStaffPins(staffResponse.employees)
+          setRecordEmployees(recordEmployeeResponse.employees)
           setReady(true)
         }
       } catch (cause) {
@@ -201,6 +214,33 @@ export function AttendanceManagement({ username, onNavigateToPayroll }: { userna
     }).sort((a, b) => a.date.localeCompare(b.date) || a.name.localeCompare(b.name))
   }, [payroll.employees, punches])
 
+  const sortedPunches = useMemo(
+    () => [...punches].sort((a, b) => b.timestamp.localeCompare(a.timestamp)),
+    [punches],
+  )
+  const attendanceEmployees = useMemo(() => {
+    const employees = new Map(payroll.employees.map(employee => [employee.id, {
+      id: employee.id,
+      number: employee.employeeNumber,
+      name: employee.name,
+    }]))
+    for (const employee of recordEmployees) {
+      if (!employees.has(employee.id)) employees.set(employee.id, {
+        id: employee.id,
+        number: employee.employeeNumber,
+        name: employee.name,
+      })
+    }
+    for (const punch of punches) {
+      if (!employees.has(punch.employeeId)) employees.set(punch.employeeId, {
+        id: punch.employeeId,
+        number: punch.employeeNumber,
+        name: punch.employeeName,
+      })
+    }
+    return [...employees.values()].sort((a, b) => a.name.localeCompare(b.name, "ar"))
+  }, [payroll.employees, punches, recordEmployees])
+
   const ensureEmployeePins = async () => {
     setBusy(true)
     setError("")
@@ -255,8 +295,9 @@ export function AttendanceManagement({ username, onNavigateToPayroll }: { userna
     }
   }
 
-  const loadReport = async () => {
+  const loadReport = useCallback(async () => {
     setBusy(true)
+    setReportLoading(true)
     setError("")
     setNotice("")
     try {
@@ -267,6 +308,50 @@ export function AttendanceManagement({ username, onNavigateToPayroll }: { userna
       setDayOverrides({})
     } catch (cause) {
       setError(cause instanceof Error ? `تعذر تحميل تقرير الحضور: ${cause.message}` : "تعذر تحميل تقرير الحضور.")
+    } finally {
+      setBusy(false)
+      setReportLoading(false)
+    }
+  }, [fromDate, toDate])
+
+  useEffect(() => {
+    if (!ready || initialReportRequested.current) return
+    initialReportRequested.current = true
+    void loadReport()
+  }, [loadReport, ready])
+
+  const resetAttendance = async (employeeId?: string) => {
+    const employee = employeeId ? attendanceEmployees.find(item => item.id === employeeId) : undefined
+    const confirmation = employee
+      ? `سيتم حذف كل حركات الحضور والانصراف للموظف ${employee.name} (${employee.number}) من كامل السجل، وليس فقط الفترة المعروضة. لا يمكن التراجع. هل تريد المتابعة؟`
+      : "سيتم حذف كل حركات الحضور والانصراف لجميع الموظفين من كامل السجل. لن تُحذف بيانات الموظفين أو PIN أو الروابط. لا يمكن التراجع. هل تريد المتابعة؟"
+    if (!window.confirm(confirmation)) return
+    setBusy(true)
+    setError("")
+    setNotice("")
+    try {
+      const response = await fetch("/api/attendance/admin/records", {
+        method: "DELETE",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...(employeeId ? { employeeId } : {}),
+          confirmation: "DELETE_ATTENDANCE_RECORDS",
+        }),
+      })
+      const result = await responseJson<{ deletedCount: number }>(response)
+      setPunches(current => employeeId
+        ? current.filter(punch => punch.employeeId !== employeeId)
+        : [])
+      setRecordEmployees(current => employeeId
+        ? current.filter(employee => employee.id !== employeeId)
+        : [])
+      setDayOverrides({})
+      setNotice(employee
+        ? `تم حذف ${result.deletedCount} حركة من سجل الموظف ${employee.name}.`
+        : `تم حذف ${result.deletedCount} حركة من سجل جميع الموظفين.`)
+    } catch (cause) {
+      setError(cause instanceof Error ? `تعذر حذف سجل الحضور: ${cause.message}` : "تعذر حذف سجل الحضور.")
     } finally {
       setBusy(false)
     }
@@ -409,10 +494,27 @@ export function AttendanceManagement({ username, onNavigateToPayroll }: { userna
                 <button type="button" onClick={() => void loadReport()} disabled={busy} className="self-end rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-bold text-white hover:bg-slate-800 disabled:opacity-50">عرض التقرير</button>
               </div>
               <div className="overflow-x-auto"><table className="w-full min-w-[680px] text-sm"><thead className="bg-slate-50"><tr>{["رقم الموظف", "الاسم", "أيام بحضور", "مجموع الساعات", "أيام للراتب"].map(label => <th key={label} className="px-3 py-2 text-right">{label}</th>)}</tr></thead><tbody className="divide-y">{summaries.map(summary => <tr key={summary.employeeId}><td className="px-3 py-2 font-bold">{summary.employeeNumber}</td><td className="px-3 py-2">{summary.name}</td><td className="px-3 py-2">{summary.workedDays}</td><td className="px-3 py-2" dir="ltr">{formatHours(summary.hours)}</td><td className="px-3 py-2"><input type="number" min="0" max={availableSheets.find(sheet => sheet.id === selectedSheetId)?.days} step="0.01" value={dayOverrides[summary.employeeId] ?? String(summary.calculatedDays)} onChange={event => setDayOverrides(current => ({ ...current, [summary.employeeId]: event.target.value }))} className="w-24 rounded-lg border px-2 py-1.5" /></td></tr>)}</tbody></table></div>
+              <details open className="rounded-xl border border-slate-200">
+                <summary className="cursor-pointer px-4 py-3 text-sm font-bold text-slate-700">سجل كل حركات الحضور والانصراف ({reportLoading ? "..." : punches.length})</summary>
+                <div className="overflow-x-auto border-t"><table className="w-full min-w-[720px] text-sm"><thead className="bg-slate-50"><tr>{["التاريخ", "الوقت (ساعة:دقيقة:ثانية)", "رقم الموظف", "اسم الموظف", "الحركة"].map(label => <th key={label} className="px-3 py-2 text-right">{label}</th>)}</tr></thead><tbody className="divide-y">{sortedPunches.map(punch => <tr key={punch.id}><td className="px-3 py-2" dir="ltr">{punch.date}</td><td className="px-3 py-2 font-mono" dir="ltr">{punch.time}</td><td className="px-3 py-2 font-bold">{punch.employeeNumber}</td><td className="px-3 py-2">{punch.employeeName}</td><td className="px-3 py-2"><span className={punch.action === "in" ? "rounded-full bg-emerald-100 px-2.5 py-1 text-xs font-bold text-emerald-800" : "rounded-full bg-rose-100 px-2.5 py-1 text-xs font-bold text-rose-800"}>{punch.action === "in" ? "حضور" : "انصراف"}</span></td></tr>)}</tbody></table>{!reportLoading && !sortedPunches.length && <p className="p-4 text-center text-xs text-slate-500">لا توجد حركات في الفترة المحددة.</p>}</div>
+              </details>
               <details className="rounded-xl border border-slate-200">
                 <summary className="cursor-pointer px-4 py-3 text-sm font-bold text-slate-700">تفاصيل يومية للحضور والانصراف ({dailyAttendance.length})</summary>
                 <div className="overflow-x-auto border-t"><table className="w-full min-w-[620px] text-sm"><thead className="bg-slate-50"><tr>{["التاريخ", "رقم الموظف", "اسم الموظف", "وقت الحضور", "وقت الانصراف", "الساعات"].map(label => <th key={label} className="px-3 py-2 text-right">{label}</th>)}</tr></thead><tbody className="divide-y">{dailyAttendance.map(day => <tr key={`${day.employeeId}:${day.date}`}><td className="px-3 py-2">{day.date}</td><td className="px-3 py-2">{day.employeeNumber}</td><td className="px-3 py-2">{day.name}</td><td className="px-3 py-2" dir="ltr">{day.arrival}</td><td className="px-3 py-2" dir="ltr">{day.departure}</td><td className="px-3 py-2" dir="ltr">{formatHours(day.hours)}</td></tr>)}</tbody></table>{!dailyAttendance.length && <p className="p-4 text-center text-xs text-slate-500">لا توجد حركات في الفترة المحددة.</p>}</div>
               </details>
+              <section className="grid gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:items-end">
+                <div><h3 className="flex items-center gap-2 text-sm font-bold text-rose-900"><Trash2 className="h-4 w-4" />إعادة تهيئة سجل الدوام</h3><p className="mt-1 text-xs leading-5 text-rose-800">الحذف يشمل كامل سجل الدوام ولا يمكن التراجع. بيانات الموظفين وPIN تبقى محفوظة، والأيام التي رُحّلت سابقًا إلى الرواتب لا تتغير.</p></div>
+                <label className="text-xs font-semibold text-rose-900">موظف محدد
+                  <select value={resetEmployeeId} onChange={event => setResetEmployeeId(event.target.value)} className={`${INPUT_CLASS} mt-1 border-rose-200`}>
+                    <option value="">اختر موظفًا...</option>
+                    {attendanceEmployees.map(employee => <option key={employee.id} value={employee.id}>{employee.number} · {employee.name}</option>)}
+                  </select>
+                </label>
+                <div className="flex flex-wrap gap-2 sm:justify-end">
+                  <button type="button" disabled={busy || !resetEmployeeId} onClick={() => void resetAttendance(resetEmployeeId)} className="rounded-xl border border-rose-300 bg-white px-3 py-2.5 text-xs font-bold text-rose-800 hover:bg-rose-100 disabled:opacity-50">حذف سجل الموظف</button>
+                  <button type="button" disabled={busy} onClick={() => void resetAttendance()} className="rounded-xl bg-rose-800 px-3 py-2.5 text-xs font-bold text-white hover:bg-rose-900 disabled:opacity-50">حذف سجل الجميع</button>
+                </div>
+              </section>
               <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
                 <label className="text-xs font-semibold">كشف الرواتب المفتوح<select value={selectedSheetId} onChange={event => setSelectedSheetId(event.target.value)} className={`${INPUT_CLASS} mt-1`}><option value="">اختر كشفاً...</option>{availableSheets.map(sheet => <option key={sheet.id} value={sheet.id}>{sheet.name} · حتى {sheet.days} يوم · {sheet.periodFrom} – {sheet.periodTo}</option>)}</select></label>
                 <button type="button" onClick={() => void importToPayroll()} disabled={busy || !summaries.length} className="inline-flex items-center justify-center gap-2 self-end rounded-xl bg-cyan-800 px-4 py-2.5 text-sm font-bold text-white hover:bg-cyan-900 disabled:opacity-50"><ArrowRightLeft className="h-4 w-4" />ترحيل أيام الحضور</button>

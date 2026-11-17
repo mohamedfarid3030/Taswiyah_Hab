@@ -17,6 +17,11 @@ export type TransferRecord = {
   amount: number
   direction: TransferDirection
   dedupeKey: string
+  searchText?: string
+  category?: string
+  noteName?: string
+  noteDate?: string
+  noteText?: string
 }
 
 export type TransferImport = {
@@ -33,6 +38,7 @@ export type TransferImport = {
 export type TransferData = {
   records: TransferRecord[]
   imports: TransferImport[]
+  categories?: string[]
 }
 
 export type TransferColumns = {
@@ -77,15 +83,15 @@ export type ParsedTransferFile = {
   duplicateCount: number
 }
 
-export const EMPTY_TRANSFER_DATA: TransferData = { records: [], imports: [] }
+export const EMPTY_TRANSFER_DATA: TransferData = { records: [], imports: [], categories: [] }
 
 const HEADER_TERMS: Record<keyof TransferColumns, RegExp> = {
   date: /(?:date|تاريخ)/i,
   reference: /(?:reference|transaction\s*(?:id|no|number)|ref(?:erence)?\s*(?:no|number)?|رقم\s*(?:مرجعي|الحوالة|العملية)|معرف\s*العملية)/i,
   name: /(?:name|customer|recipient|beneficiary|sender|اسم|زبون|عميل|مستفيد|مرسل|مستلم)/i,
   amount: /(?:amount|value|المبلغ|القيمة)/i,
-  debit: /(?:debit|paid|withdrawal|مبالغ\s*مدفوعة|مدين|مدفوع|سحب|صادر)/i,
-  credit: /(?:credit|received|deposit|مبالغ\s*مستلمة|دائن|مستلم|إيداع|ايداع|وارد)/i,
+  debit: /(?:debit|paid|moneyout|withdrawal|مبالغ\s*مدفوعة|مدين|مدفوع|سحب|صادر)/i,
+  credit: /(?:credit|received|moneyin|deposit|مبالغ\s*مستلمة|دائن|مستلم|إيداع|ايداع|وارد)/i,
   direction: /(?:direction|transaction\s*type|type|نوع\s*(?:العملية|الحركة)|اتجاه)/i,
   details: /(?:description|details|memo|narrative|الايضاحات|التفاصيل|البيان|الوصف|ملاحظات)/i,
   currency: /(?:currency|العملة|نوع\s*العملة)/i,
@@ -128,7 +134,7 @@ function nameSkeleton(value: unknown) {
   const normalized = normalizeTransferSearch(value).replace(/\s+/g, "")
   const phonetic = Array.from(normalized, character => arabicToLatin[character] ?? character).join("")
   return phonetic
-    .replace(/[aeiou]/g, "")
+    .replace(/[aeiouy]/g, "")
     .replace(/(.)\1+/g, "$1")
 }
 
@@ -185,7 +191,9 @@ function toIsoDate(value: unknown) {
 }
 
 function extractReference(details: string) {
-  return details.match(/\/\s*(\d{8,})\s*\//)?.[1] ?? ""
+  return details.match(/(?:رقم\s*(?:الحركة|العملية)|transaction\s*(?:id|no|number))\s*[:#-]?\s*(\d{5,})/i)?.[1]
+    ?? details.match(/\/\s*(\d{8,})\s*\//)?.[1]
+    ?? ""
 }
 
 function createRecord(
@@ -219,13 +227,14 @@ function createRecord(
   }
 }
 
-export function canonicalTransferDedupeKey(record: Pick<TransferRecord, "dedupeKey" | "reference" | "amount">) {
+export function canonicalTransferDedupeKey(record: Pick<TransferRecord, "dedupeKey" | "reference" | "amount" | "name">) {
   if (!record.reference) return record.dedupeKey
   const marker = record.dedupeKey.lastIndexOf(":ref:")
   if (marker < 0) return record.dedupeKey
   const prefix = record.dedupeKey.slice(0, marker)
   const reference = normalizeTransferSearch(record.reference).replace(/\s/g, "")
-  return `${prefix}:ref:${reference}:amount:${Math.abs(record.amount)}`
+  const name = normalizeTransferSearch(record.name)
+  return `${prefix}:name:${name}:ref:${reference}:amount:${Math.abs(record.amount)}`
 }
 
 export function canonicalTransferReferenceKey(record: Pick<TransferRecord, "dedupeKey" | "reference">) {
@@ -240,7 +249,11 @@ export function canonicalTransferReferenceKey(record: Pick<TransferRecord, "dedu
 export function suggestTransferColumns(headers: string[]): TransferColumns {
   const columns = {} as TransferColumns
   for (const key of Object.keys(HEADER_TERMS) as Array<keyof TransferColumns>) {
-    const index = headers.findIndex(header => HEADER_TERMS[key].test(normalizeHeader(header)))
+    const index = headers.findIndex(header => {
+      const normalized = normalizeHeader(header)
+      if (key === "amount" && /(?:date|تاريخ)/i.test(normalized)) return false
+      return HEADER_TERMS[key].test(normalized)
+    })
     columns[key] = index >= 0 ? index : null
   }
   const actualDate = headers.findIndex(header => /(?:actual|فعلي)/i.test(normalizeHeader(header)) && HEADER_TERMS.date.test(normalizeHeader(header)))
@@ -261,6 +274,30 @@ export async function readTransferFile(file: File): Promise<TransferSheet> {
       blankrows: false,
     })
     if (rows.length < 2) continue
+    let bestHeaderIndex = -1
+    let bestHeaderScore = -1
+    let bestColumns: TransferColumns | null = null
+    const scanLimit = Math.min(rows.length - 1, 100)
+    for (let rowIndex = 0; rowIndex < scanLimit; rowIndex++) {
+      const headers = rows[rowIndex].map(value => String(value ?? ""))
+      const columns = suggestTransferColumns(headers)
+      const hasAmount = columns.amount !== null || columns.debit !== null || columns.credit !== null
+      if (columns.date === null || !hasAmount) continue
+      const score = Object.values(columns).filter(column => column !== null).length
+      if (score > bestHeaderScore) {
+        bestHeaderIndex = rowIndex
+        bestHeaderScore = score
+        bestColumns = columns
+      }
+    }
+    if (bestHeaderIndex >= 0 && bestColumns) {
+      const headers = rows[bestHeaderIndex].map((value, index) => String(value || `عمود ${index + 1}`))
+      return {
+        headers,
+        rows: rows.slice(bestHeaderIndex + 1),
+        columns: bestColumns,
+      }
+    }
     const headers = rows[0].map((value, index) => String(value || `عمود ${index + 1}`))
     return { headers, rows: rows.slice(1), columns: suggestTransferColumns(headers) }
   }
@@ -281,7 +318,7 @@ export function parseTransferRows(
 
   const records: TransferRecord[] = []
   const recordRows: ParsedTransferFile["recordRows"] = []
-  const seenReferencesInFile = new Map<string, { record: TransferRecord; rowNumber: number }>()
+  const seenReferencesInFile = new Map<string, Array<{ record: TransferRecord; rowNumber: number }>>()
   const rowOccurrences = new Map<string, number>()
   const duplicates: ParsedTransferFile["duplicates"] = []
   const mismatches: ParsedTransferFile["mismatches"] = []
@@ -347,27 +384,31 @@ export function parseTransferRows(
         accountName,
         importCurrency,
       )
+      record.searchText = row
+        .map(value => String(value ?? "").trim())
+        .filter(Boolean)
+        .join(" ")
       if (reference) {
         const referenceKey = canonicalTransferReferenceKey(record)
         const matchedReference = seenReferencesInFile.get(referenceKey)
+          ?.find(item => canonicalTransferDedupeKey(item.record) === canonicalTransferDedupeKey(record))
         if (matchedReference) {
-          if (matchedReference.record.amount === record.amount) {
-            duplicates.push({ rowNumber, record, matchedRecord: matchedReference.record, matchedRowNumber: matchedReference.rowNumber })
-            rowHadDuplicate = true
-          } else {
-            mismatches.push({ rowNumber, record, matchedRecord: matchedReference.record, matchedRowNumber: matchedReference.rowNumber })
-            rowHadMismatch = true
-          }
+          duplicates.push({ rowNumber, record, matchedRecord: matchedReference.record, matchedRowNumber: matchedReference.rowNumber })
+          rowHadDuplicate = true
           continue
         }
-        seenReferencesInFile.set(referenceKey, { record, rowNumber })
+        const matchingReferences = seenReferencesInFile.get(referenceKey) ?? []
+        matchingReferences.push({ record, rowNumber })
+        seenReferencesInFile.set(referenceKey, matchingReferences)
       }
       records.push(record)
       recordRows.push({ record, rowNumber })
       rowHadTransfer = true
     }
-    const hasData = row.some(value => String(value ?? "").trim() !== "")
-    if (hasData && (rowHadInvalidTransfer || (!rowHadTransfer && !rowHadDuplicate && !rowHadMismatch))) {
+    const hasTransactionAmount = [columns.amount, columns.debit, columns.credit]
+      .some(index => index !== null && String(row[index] ?? "").trim() !== "")
+    const hasTransferFields = date !== null || hasTransactionAmount
+    if (hasTransferFields && (rowHadInvalidTransfer || (!rowHadTransfer && !rowHadDuplicate && !rowHadMismatch))) {
       invalidCount++
       invalidRows.push({ rowNumber, values: row, reason: invalidReason })
     }
@@ -384,25 +425,42 @@ export function transferMatchesSearch(record: TransferRecord, query: string) {
   return createTransferSearchMatcher(query)(record)
 }
 
+export function createTransferNameSearchMatcher(query: string, matchOtherScript = false) {
+  const normalizedQuery = normalizeTransferSearch(query)
+  if (!normalizedQuery) return () => true
+  const queryTokens = normalizedQuery.split(/\s+/)
+  const querySkeleton = matchOtherScript ? nameSkeleton(normalizedQuery) : ""
+  return (record: TransferRecord) => {
+    const normalizedName = normalizeTransferSearch(record.name)
+    if (!normalizedName) return false
+    const nameTokens = normalizedName.split(/\s+/)
+    if (normalizedName.includes(normalizedQuery)
+      || queryTokens.every(token => nameTokens.some(nameToken => nameToken.includes(token)))) return true
+    if (!matchOtherScript || querySkeleton.length < 3) return false
+    const nameSkeletonValue = nameSkeleton(normalizedName)
+    return nameSkeletonValue.length >= 3 && nameSkeletonValue.includes(querySkeleton)
+  }
+}
+
 const transferSearchCache = new WeakMap<TransferRecord, {
   fields: string[]
   nameTokens: Array<{ value: string; skeleton: string }>
   nameSkeleton: string
 }>()
 
-export function createTransferSearchMatcher(query: string) {
+export function createTransferSearchMatcher(query: string, matchOtherScript = true) {
   const normalizedQuery = normalizeTransferSearch(query)
   if (!normalizedQuery) return () => true
   const queryDate = toIsoDate(query)
   const queryTokens = normalizedQuery.split(/\s+/)
-  const querySkeletons = queryTokens.map(nameSkeleton)
-  const querySkeleton = nameSkeleton(query)
+  const querySkeletons = matchOtherScript ? queryTokens.map(nameSkeleton) : []
+  const querySkeleton = matchOtherScript ? nameSkeleton(query) : ""
   return (record: TransferRecord) => {
     if (queryDate && record.date === queryDate) return true
     let searchable = transferSearchCache.get(record)
     if (!searchable) {
       searchable = {
-        fields: [record.name, record.reference, record.details, record.currency, record.accountName, record.date, record.amount]
+        fields: [record.name, record.reference, record.details, record.searchText, record.currency, record.accountName, record.date, record.amount]
           .map(value => normalizeTransferSearch(value)),
         nameTokens: normalizeTransferSearch(record.name).split(/\s+/).filter(Boolean)
           .map(value => ({ value, skeleton: nameSkeleton(value) })),
@@ -411,6 +469,8 @@ export function createTransferSearchMatcher(query: string) {
       transferSearchCache.set(record, searchable)
     }
     if (searchable.fields.some(value => value.includes(normalizedQuery))) return true
+    if (queryTokens.every(token => searchable.fields.some(value => value.includes(token)))) return true
+    if (!matchOtherScript) return false
     const matchesAllNameTokens = queryTokens.every((token, index) => {
       const skeleton = querySkeletons[index]
       return searchable.nameTokens.some(nameToken =>

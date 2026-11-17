@@ -1,7 +1,7 @@
 "use client"
 
 import { useCallback, useEffect, useRef, useState } from "react"
-import { BellRing, ChevronLeft } from "lucide-react"
+import { BellRing, ChevronLeft, History } from "lucide-react"
 import { LoginScreen } from "./login-screen"
 import { AppSidebar, type ViewId } from "./app-sidebar"
 import { ProfileView } from "./profile-view"
@@ -22,7 +22,9 @@ import { EmployeePayroll } from "./employee-payroll"
 import { TransfersManagement } from "./transfers-management"
 import { CashboxFinance } from "./cashbox-finance"
 import { SalesInvoice } from "./sales-invoice"
+import { ProductTemplateTool } from "./product-template-tool"
 import { AttendanceManagement } from "./attendance-management"
+import { AccountingManagement } from "./accounting-management"
 import { useGlobalLoading } from "./global-loading"
 import { readSafetyAudit, SAFETY_AUDIT_LIMIT, SAFETY_LOCK_KEY, type SafetyAuditEntry, verifySafetyActivationPassword, verifySafetyUnlockPassword, writeSafetyAudit } from "../lib/safety-audit"
 import { centralLogout, centralSession, centralStorageEnabled, centralStorageGet, centralStorageSet, type CentralUser } from "../lib/central-storage"
@@ -35,6 +37,10 @@ const VIEW_LABELS: Record<ViewId, string> = {
   transfers: "منصة الحوالات",
   cashbox: "الصندوق المالي",
   salesInvoice: "منصة الفواتير",
+  productTemplate: "تجهيز ملف المنتجات",
+  customers: "دليل الزبائن",
+  suppliers: "دليل الموردين",
+  accounts: "دليل الحسابات والقيود",
   customerBalances: "أرصدة الزبائن",
   customerNotes: "ملاحظات وتذكيرات",
   documentStudio: "المستندات الذكية",
@@ -79,6 +85,8 @@ export function AppShell() {
   const [customerPolicyError, setCustomerPolicyError] = useState("")
   const [view, setView] = useState<ViewId>("recon")
   const [customerReminderCount, setCustomerReminderCount] = useState(0)
+  const [customerBalanceHistoryCount, setCustomerBalanceHistoryCount] = useState(0)
+  const [balanceHistoryRequest, setBalanceHistoryRequest] = useState(0)
   const [memoReminderCount, setMemoReminderCount] = useState(0)
   const [customerMissingPolicy, setCustomerMissingPolicy] = useState<MissingCustomerPolicy>("keep_zero")
   const [customerPolicyReady, setCustomerPolicyReady] = useState(false)
@@ -410,15 +418,29 @@ export function AppShell() {
         />
       </div>
       <div className="recon-scope flex-1 overflow-y-auto">
-        {view === "home" && <App key="home" initialPage="main" onSafeActivities={onSafeActivities} />}
+        {view === "home" && <App key="home" initialPage="recon2" onSafeActivities={onSafeActivities} onNavigateToAppSection={setView} />}
         {view === "fuel" && <FuelManagement username={username ?? ""} />}
         {view === "payroll" && <EmployeePayroll username={username ?? ""} />}
         {view === "attendance" && centralStorageEnabled && <AttendanceManagement username={username ?? ""} onNavigateToPayroll={() => setView("payroll")} />}
         {view === "transfers" && <TransfersManagement username={username ?? ""} />}
         {view === "cashbox" && <CashboxFinance username={username ?? ""} />}
         {view === "salesInvoice" && <SalesInvoice username={username ?? ""} />}
+        {view === "productTemplate" && <ProductTemplateTool />}
+        {view === "customers" && <AccountingManagement username={username ?? ""} section="customers" />}
+        {view === "suppliers" && <AccountingManagement
+          username={username ?? ""}
+          section="suppliers"
+          onOpenFuelInvoice={invoiceId => {
+            const normalizedUsername = (username ?? "").normalize("NFKC").trim().toLocaleLowerCase("en-US")
+            sessionStorage.setItem(`fuel_invoice_to_open:${normalizedUsername}`, invoiceId)
+            setView("fuel")
+          }}
+        />}
+        {view === "accounts" && <AccountingManagement username={username ?? ""} section="accounts" />}
         <CustomerBalances
           onDueRemindersChange={setCustomerReminderCount}
+          onBalanceHistoryCountChange={setCustomerBalanceHistoryCount}
+          openHistoryRequest={balanceHistoryRequest}
           remindersEnabled={!safetyLocked}
           visible={view === "customerBalances"}
           username={username ?? ""}
@@ -435,7 +457,7 @@ export function AppShell() {
         {view === "ingestion" && centralStorageEnabled && <DataIngestionHub />}
         {view === "weeklyReport" && centralStorageEnabled && <WeeklyReportDashboard />}
         {view === "adminUsers" && isAdmin && centralStorageEnabled && <AdminUsersView />}
-        {view === "recon" && <App key="recon" initialPage="recon2" onSafeActivities={onSafeActivities} />}
+        {view === "recon" && <App key="recon" initialPage="recon2" onSafeActivities={onSafeActivities} onNavigateToAppSection={setView} />}
         {view === "assistant" && <App key="assistant" initialPage="assist" onSafeActivities={onSafeActivities} />}
         {view === "manual" && <App key="manual" initialPage="manual" onSafeActivities={onSafeActivities} />}
         {view === "report" && <App key="report" initialPage="report" onSafeActivities={onSafeActivities} />}
@@ -469,13 +491,36 @@ export function AppShell() {
           {pendingAuditCount} محاولة غير آمنة بانتظار المراجعة
         </button>
       )}
+      {customerBalanceHistoryCount > 0 && !safetyLocked && (
+        <button
+          type="button"
+          onClick={() => {
+            setView("customerBalances")
+            setBalanceHistoryRequest(current => current + 1)
+          }}
+          aria-label="فتح سجل فروقات أرصدة الزبائن"
+          title="سجل فروقات أرصدة الزبائن"
+          className={`group fixed left-4 ${pendingAuditCount > 0 ? "top-16" : "top-4"} z-50 flex h-11 w-11 items-center justify-center rounded-full border border-cyan-300 bg-cyan-50 text-cyan-900 shadow-lg transition-[width,border-radius,background-color] duration-300 hover:w-60 hover:justify-start hover:rounded-lg hover:bg-cyan-100 focus-visible:w-60 focus-visible:justify-start focus-visible:rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500`}
+        >
+          <span className="relative flex h-11 w-11 shrink-0 items-center justify-center">
+            <History className="h-5 w-5" />
+            <span className="absolute -left-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-cyan-700 px-0.5 text-[9px] font-bold leading-none text-white">
+              {customerBalanceHistoryCount.toLocaleString("ar")}
+            </span>
+          </span>
+          <span className="max-w-0 overflow-hidden text-xs font-semibold opacity-0 transition-[max-width,opacity] duration-300 group-hover:mr-1 group-hover:max-w-[190px] group-hover:opacity-100 group-focus-visible:mr-1 group-focus-visible:max-w-[190px] group-focus-visible:opacity-100">
+            سجل فروقات أرصدة الزبائن
+          </span>
+        </button>
+      )}
       {customerReminderCount > 0 && view !== "customerBalances" && !safetyLocked && (
         <button
           type="button"
           onClick={() => setView("customerBalances")}
           aria-label={`${customerReminderCount.toLocaleString("ar")} تذكير مستحق لأرصدة الزبائن`}
           title={`${customerReminderCount.toLocaleString("ar")} تذكير مستحق لأرصدة الزبائن`}
-          className="group fixed right-4 top-4 z-50 flex h-11 w-11 items-center justify-center overflow-hidden whitespace-nowrap rounded-full border border-amber-300 bg-amber-50 text-amber-900 shadow-lg transition-[width,border-radius,background-color] duration-300 ease-out hover:w-80 hover:justify-start hover:rounded-lg hover:bg-amber-100 focus-visible:w-80 focus-visible:justify-start focus-visible:rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
+          style={{ top: `${16 + (pendingAuditCount > 0 ? 48 : 0) + (customerBalanceHistoryCount > 0 ? 48 : 0)}px` }}
+          className="group fixed left-4 z-50 flex h-11 w-11 items-center justify-center whitespace-nowrap rounded-full border border-amber-300 bg-amber-50 text-amber-900 shadow-lg transition-[width,border-radius,background-color] duration-300 ease-out hover:w-80 hover:justify-start hover:rounded-lg hover:bg-amber-100 focus-visible:w-80 focus-visible:justify-start focus-visible:rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500"
         >
           <span className="relative flex h-11 w-11 shrink-0 items-center justify-center">
             <BellRing className="h-5 w-5" />
@@ -494,7 +539,8 @@ export function AppShell() {
           onClick={() => setView("customerNotes")}
           aria-label={`${memoReminderCount.toLocaleString("ar")} تذكير مستحق في الملاحظات`}
           title={`${memoReminderCount.toLocaleString("ar")} تذكير مستحق في الملاحظات`}
-          className="group fixed right-4 top-16 z-50 flex h-11 w-11 items-center justify-center overflow-hidden whitespace-nowrap rounded-full border border-cyan-300 bg-cyan-50 text-cyan-900 shadow-lg transition-[width,border-radius,background-color] duration-300 ease-out hover:w-80 hover:justify-start hover:rounded-lg hover:bg-cyan-100 focus-visible:w-80 focus-visible:justify-start focus-visible:rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
+          style={{ top: `${16 + (pendingAuditCount > 0 ? 48 : 0) + (customerBalanceHistoryCount > 0 ? 48 : 0) + (customerReminderCount > 0 && view !== "customerBalances" && !safetyLocked ? 48 : 0)}px` }}
+          className="group fixed left-4 z-50 flex h-11 w-11 items-center justify-center whitespace-nowrap rounded-full border border-cyan-300 bg-cyan-50 text-cyan-900 shadow-lg transition-[width,border-radius,background-color] duration-300 ease-out hover:w-80 hover:justify-start hover:rounded-lg hover:bg-cyan-100 focus-visible:w-80 focus-visible:justify-start focus-visible:rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
         >
           <span className="relative flex h-11 w-11 shrink-0 items-center justify-center">
             <BellRing className="h-5 w-5" />

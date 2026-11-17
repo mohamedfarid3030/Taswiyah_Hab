@@ -1,5 +1,6 @@
 import { drizzle } from "drizzle-orm/node-postgres";
 import pg from "pg";
+import { readFileSync } from "node:fs";
 import * as schema from "./schema";
 
 const { Pool } = pg;
@@ -10,8 +11,16 @@ if (!process.env.DATABASE_URL) {
   );
 }
 
+const databaseSslCaPath = process.env.DATABASE_SSL_CA_PATH?.trim();
+const databaseSsl = databaseSslCaPath
+  ? { ca: readFileSync(databaseSslCaPath, "utf8"), rejectUnauthorized: true }
+  : process.env.DATABASE_SSL === "true"
+    ? { rejectUnauthorized: true }
+    : undefined;
+
 export const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
+  ...(databaseSsl ? { ssl: databaseSsl } : {}),
   connectionTimeoutMillis: 8_000,
   idleTimeoutMillis: 30_000,
   keepAlive: true,

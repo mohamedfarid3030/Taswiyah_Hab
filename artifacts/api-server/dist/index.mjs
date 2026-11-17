@@ -47130,7 +47130,8 @@ __export(src_exports, {
   pool: () => pool,
   userFiles: () => userFiles
 });
-var Pool3, pool, db;
+import { readFileSync } from "node:fs";
+var Pool3, databaseSslCaPath, databaseSsl, pool, db;
 var init_src2 = __esm({
   "../../lib/db/src/index.ts"() {
     "use strict";
@@ -47144,8 +47145,11 @@ var init_src2 = __esm({
         "DATABASE_URL must be set. Did you forget to provision a database?"
       );
     }
+    databaseSslCaPath = process.env.DATABASE_SSL_CA_PATH?.trim();
+    databaseSsl = databaseSslCaPath ? { ca: readFileSync(databaseSslCaPath, "utf8"), rejectUnauthorized: true } : process.env.DATABASE_SSL === "true" ? { rejectUnauthorized: true } : void 0;
     pool = new Pool3({
       connectionString: process.env.DATABASE_URL,
+      ...databaseSsl ? { ssl: databaseSsl } : {},
       connectionTimeoutMillis: 8e3,
       idleTimeoutMillis: 3e4,
       keepAlive: true,
@@ -48032,6 +48036,33 @@ var init_attendance = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u062D\u0641\u0638 \u0623\u0631\u0642\u0627\u0645 \u0627\u0644\u0645\u0648\u0638\u0641\u064A\u0646 \u0627\u0644\u0633\u0631\u064A\u0629." });
       }
     });
+    router4.get("/attendance/admin/records/employees", requireSession, async (request, response) => {
+      const ownerId = request.appUser.id;
+      const prefix = `attendance:records:${ownerId}:`;
+      try {
+        const pool2 = await getDataStore();
+        const { rows } = await pool2.query(
+          "SELECT value FROM app_data WHERE owner = $1 AND left(key, length($2)) = $2",
+          [ownerId, prefix]
+        );
+        const employees = /* @__PURE__ */ new Map();
+        for (const row of rows) {
+          if (!Array.isArray(row.value)) continue;
+          for (const record of row.value) {
+            if (!isRecord(record) || typeof record.employeeId !== "string" || typeof record.employeeNumber !== "string" || typeof record.employeeName !== "string") continue;
+            employees.set(record.employeeId, {
+              id: record.employeeId,
+              employeeNumber: record.employeeNumber,
+              name: record.employeeName
+            });
+          }
+        }
+        response.json({ employees: [...employees.values()] });
+      } catch (error) {
+        logger.error({ err: error }, "Attendance employee record list read failed");
+        response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u062A\u062D\u0645\u064A\u0644 \u0642\u0627\u0626\u0645\u0629 \u0645\u0648\u0638\u0641\u064A \u0633\u062C\u0644 \u0627\u0644\u062D\u0636\u0648\u0631." });
+      }
+    });
     router4.get("/attendance/admin/records", requireSession, async (request, response) => {
       const from = request.query.from;
       const to = request.query.to;
@@ -48068,6 +48099,51 @@ var init_attendance = __esm({
       } catch (error) {
         logger.error({ err: error }, "Attendance report read failed");
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u062A\u062D\u0645\u064A\u0644 \u062A\u0642\u0631\u064A\u0631 \u0627\u0644\u062D\u0636\u0648\u0631." });
+      }
+    });
+    router4.delete("/attendance/admin/records", requireSession, async (request, response) => {
+      const employeeId = request.body?.employeeId;
+      if (employeeId !== void 0 && (typeof employeeId !== "string" || employeeId.length < 1 || employeeId.length > 128) || request.body?.confirmation !== "DELETE_ATTENDANCE_RECORDS") {
+        response.status(400).json({ error: "\u0637\u0644\u0628 \u062D\u0630\u0641 \u0633\u062C\u0644 \u0627\u0644\u062D\u0636\u0648\u0631 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D \u0623\u0648 \u0644\u0645 \u064A\u062A\u0645 \u062A\u0623\u0643\u064A\u062F\u0647." });
+        return;
+      }
+      const ownerId = request.appUser.id;
+      const prefix = `attendance:records:${ownerId}:`;
+      try {
+        const pool2 = await getDataStore();
+        const client = await pool2.connect();
+        let deletedCount = 0;
+        try {
+          await client.query("BEGIN");
+          const { rows } = await client.query(
+            "SELECT key, value FROM app_data WHERE owner = $1 AND left(key, length($2)) = $2 ORDER BY key FOR UPDATE",
+            [ownerId, prefix]
+          );
+          for (const row of rows) {
+            const records = Array.isArray(row.value) ? row.value : [];
+            const remaining = employeeId === void 0 ? [] : records.filter((record) => !isRecord(record) || record.employeeId !== employeeId);
+            deletedCount += records.length - remaining.length;
+            if (remaining.length === records.length) continue;
+            if (remaining.length) {
+              await client.query(
+                "UPDATE app_data SET value = $1::jsonb, updated_at = NOW() WHERE owner = $2 AND key = $3",
+                [JSON.stringify(remaining), ownerId, row.key]
+              );
+            } else {
+              await client.query("DELETE FROM app_data WHERE owner = $1 AND key = $2", [ownerId, row.key]);
+            }
+          }
+          await client.query("COMMIT");
+        } catch (error) {
+          await client.query("ROLLBACK").catch((rollbackError) => logger.error({ err: rollbackError }, "Attendance reset rollback failed"));
+          throw error;
+        } finally {
+          client.release();
+        }
+        response.json({ deletedCount });
+      } catch (error) {
+        logger.error({ err: error }, "Attendance record reset failed");
+        response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u062D\u0630\u0641 \u0633\u062C\u0644 \u0627\u0644\u062D\u0636\u0648\u0631. \u0644\u0645 \u064A\u062A\u0645 \u0627\u0639\u062A\u0645\u0627\u062F \u0627\u0644\u0639\u0645\u0644\u064A\u0629." });
       }
     });
     publicPunchBody = import_express4.default.json({ limit: "8kb" });
@@ -48268,7 +48344,7 @@ var init_app = __esm({
 var import_dotenv = __toESM(require_dist(), 1);
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
-import { readFileSync } from "node:fs";
+import { readFileSync as readFileSync2 } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import_dotenv.default.config({
@@ -48294,8 +48370,8 @@ if (Boolean(tlsKeyPath) !== Boolean(tlsCertPath)) {
   throw new Error("Set both API_TLS_KEY_PATH and API_TLS_CERT_PATH to enable HTTPS.");
 }
 var server = tlsKeyPath && tlsCertPath ? createHttpsServer({
-  key: readFileSync(tlsKeyPath),
-  cert: readFileSync(tlsCertPath)
+  key: readFileSync2(tlsKeyPath),
+  cert: readFileSync2(tlsCertPath)
 }, app2) : createHttpServer(app2);
 server.listen(port, "0.0.0.0", () => {
   const protocol = tlsKeyPath ? "https" : "http";

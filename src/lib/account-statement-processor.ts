@@ -46,6 +46,83 @@ export function cleanStatementText(value: StatementCell): StatementCell {
     .trim()
 }
 
+export function parseStatementAmount(value: StatementCell): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null
+  if (typeof value !== "string") return null
+
+  const localizedDigits = value
+    .normalize("NFKC")
+    .replace(/[٠-٩]/g, digit => String(digit.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, digit => String(digit.charCodeAt(0) - 0x06f0))
+  const isNegative = /^\s*\(.*\)\s*$/.test(localizedDigits)
+  let normalized = localizedDigits
+    .replace(/[−﹣]/g, "-")
+    .replace(/[٬،]/g, ",")
+    .replace(/٫/g, ".")
+    .replace(/[^\d.,+-]/g, "")
+    .trim()
+
+  if (normalized.includes(",") && normalized.includes(".")) {
+    const lastComma = normalized.lastIndexOf(",")
+    const lastPeriod = normalized.lastIndexOf(".")
+    normalized = lastComma > lastPeriod
+      ? normalized.replace(/\./g, "").replace(",", ".")
+      : normalized.replace(/,/g, "")
+  } else if (normalized.includes(",")) {
+    normalized = /,\d{1,2}$/.test(normalized)
+      ? normalized.replace(",", ".")
+      : normalized.replace(/,/g, "")
+  }
+
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(normalized)) return null
+  const amount = Number(normalized)
+  if (!Number.isFinite(amount)) return null
+  return isNegative ? -Math.abs(amount) : amount
+}
+
+export function getStatementAmountColumns(headers: string[]): { debit: number[]; credit: number[] } {
+  const debit: number[] = []
+  const credit: number[] = []
+  headers.forEach((header, index) => {
+    const normalized = normalizeHeader(header)
+    if (/مدين|debit|paid|payment|withdrawal|مبالغمدفوعة|سحب|مصروف/.test(normalized)) debit.push(index)
+    if (/دائن|credit|received|deposit|مبالغمستلمة|ايداع/.test(normalized)) credit.push(index)
+  })
+  return { debit, credit }
+}
+
+export function normalizeStatementAmountCells(
+  headers: string[],
+  rows: StatementCell[][],
+): StatementCell[][] {
+  const { debit, credit } = getStatementAmountColumns(headers)
+  const amountColumns = new Set([...debit, ...credit])
+  return rows.map(row => row.map((value, index) => {
+    if (!amountColumns.has(index) || value === null || value === undefined || value === "") return value ?? ""
+    return parseStatementAmount(value) ?? value
+  }))
+}
+
+export function sumStatementAmounts(
+  headers: string[],
+  rows: StatementCell[][],
+): { debit: number; credit: number; net: number; hasDebit: boolean; hasCredit: boolean } {
+  const columns = getStatementAmountColumns(headers)
+  const sumColumns = (indexes: number[]) => rows.reduce((total, row) => total + indexes.reduce(
+    (rowTotal, index) => rowTotal + (parseStatementAmount(row[index]) ?? 0),
+    0,
+  ), 0)
+  const debit = sumColumns(columns.debit)
+  const credit = sumColumns(columns.credit)
+  return {
+    debit,
+    credit,
+    net: debit - credit,
+    hasDebit: columns.debit.length > 0,
+    hasCredit: columns.credit.length > 0,
+  }
+}
+
 function headerCandidateScore(row: StatementCell[]): number {
   const indexes = row.map((cell, index) => hasValue(cell) ? index : -1).filter((index) => index >= 0)
   if (indexes.length < 2) return -1

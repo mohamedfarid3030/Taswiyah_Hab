@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type DragEvent } from "react"
 import * as XLSX from "xlsx"
 import { AlertTriangle, ArrowDownToLine, ChevronDown, ChevronLeft, ChevronRight, FileSpreadsheet, Plus, RefreshCw, ShieldCheck, Sparkles, Trash2, Upload, X } from "lucide-react"
-import { cleanStatementText, extractStatementRows, isStatementNoiseRow, mergeSelectedStatements, removeStatementBalances, type StatementCell, type StatementFormat } from "../lib/account-statement-processor"
-import { compareTableValues, formatMonthKey, getMonthKey, getTableDateColumn, normalizeTableHeader } from "../lib/table-view"
+import { cleanStatementText, extractStatementRows, getStatementAmountColumns, isStatementNoiseRow, mergeSelectedStatements, normalizeStatementAmountCells, removeStatementBalances, sumStatementAmounts, type StatementCell, type StatementFormat } from "../lib/account-statement-processor"
+import { compareTableValues, formatMonthKey, getMonthKey, getTableDateColumn, normalizeTableHeader, parseTableDate } from "../lib/table-view"
 import { useGlobalLoading } from "./global-loading"
 
 type StatementDocument = {
@@ -42,12 +42,13 @@ async function parseFile(file: File): Promise<StatementDocument> {
   if (!statement.rows.length) throw new Error("تم التعرف على الأعمدة، لكن لم يتم العثور على حركات.")
   const rows = statement.rows.map((values) => Object.fromEntries(statement.headers.map((header, index) => [header, values[index] ?? ""])))
   const cleaned = removeStatementBalances(statement.headers, rows)
+  const cleanedRows = cleaned.rows.map((row) => cleaned.headers.map((header) => cleanStatementText((row[header] ?? "") as StatementCell)))
   return {
     id: `${Date.now()}-${nextId++}`,
     fileName: file.name,
     format: statement.format,
     headers: cleaned.headers,
-    rows: cleaned.rows.map((row) => cleaned.headers.map((header) => cleanStatementText((row[header] ?? "") as StatementCell))),
+    rows: normalizeStatementAmountCells(cleaned.headers, cleanedRows),
     selectedColumns: cleaned.headers.map(() => true),
     selectedRows: cleaned.rows.map(() => true),
     pages: statement.headerBlocks,
@@ -64,11 +65,19 @@ export function AccountStatementProcessor() {
   const [downloaded, setDownloaded] = useState(false)
   const [filterNotice, setFilterNotice] = useState("")
   const [selectedMonth, setSelectedMonth] = useState("all")
+  const [startDate, setStartDate] = useState("")
+  const [endDate, setEndDate] = useState("")
   const monthInitialized = useRef(false)
   const [sortColumn, setSortColumn] = useState("")
   const [sortDescending, setSortDescending] = useState(false)
   useGlobalLoading(busy, "جاري قراءة ملفات الكشوف...")
   const merged = useMemo(() => mergeSelectedStatements(documents), [documents])
+  const allTransactions = useMemo(() => mergeSelectedStatements(documents.map(document => ({
+    headers: document.headers,
+    rows: document.rows,
+    selectedColumns: document.headers.map(() => true),
+    selectedRows: document.rows.map(() => true),
+  }))), [documents])
   const selectedCount = documents.reduce((count, item) => count + item.selectedRows.filter(Boolean).length, 0)
   const monthOptions = useMemo(() => {
     const months = new Set<string>()
@@ -92,29 +101,39 @@ export function AccountStatementProcessor() {
       setSelectedMonth(monthOptions.includes("2026-01") ? "2026-01" : monthOptions[0])
     }
   }, [monthOptions, selectedMonth])
+  const hasDateRange = Boolean(startDate || endDate)
+  const invalidDateRange = Boolean(startDate && endDate && startDate > endDate)
+  const matchesActiveDateFilter = (value: StatementCell, dateColumn: number) => {
+    if (hasDateRange) {
+      if (invalidDateRange || dateColumn < 0) return false
+      const date = parseTableDate(value)
+      if (!date) return false
+      const dateKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`
+      return (!startDate || dateKey >= startDate) && (!endDate || dateKey <= endDate)
+    }
+    const month = getMonthKey(value)
+    return selectedMonth === "all" || (selectedMonth === "undated"
+      ? dateColumn < 0 || !month
+      : dateColumn >= 0 && month === selectedMonth)
+  }
   const visibleSelectedCount = useMemo(() => documents.reduce((count, document) => {
     const dateColumn = getTableDateColumn(document.headers)
     return count + document.rows.reduce((documentCount, row, index) => {
-      const matchesMonth = selectedMonth === "all" || (selectedMonth === "undated"
-        ? dateColumn < 0 || !getMonthKey(row[dateColumn])
-        : dateColumn >= 0 && getMonthKey(row[dateColumn]) === selectedMonth)
-      return documentCount + (matchesMonth && document.selectedRows[index] ? 1 : 0)
+      return documentCount + (matchesActiveDateFilter(row[dateColumn], dateColumn) && document.selectedRows[index] ? 1 : 0)
     }, 0)
-  }, 0), [documents, selectedMonth])
+  }, 0), [documents, selectedMonth, startDate, endDate, hasDateRange, invalidDateRange])
 
   const mergedDateColumn = getTableDateColumn(merged.headers)
   const activeSortColumn = sortColumn || merged.headers[mergedDateColumn] || ""
   const visibleMergedRows = useMemo(() => {
     const rows = merged.rows.flatMap(row => {
-      const matchesMonth = selectedMonth === "all" || (selectedMonth === "undated"
-        ? mergedDateColumn < 0 || !getMonthKey(row[mergedDateColumn])
-        : mergedDateColumn >= 0 && getMonthKey(row[mergedDateColumn]) === selectedMonth)
-      return matchesMonth ? [row] : []
+      return matchesActiveDateFilter(row[mergedDateColumn], mergedDateColumn) ? [row] : []
     })
     const column = merged.headers.indexOf(activeSortColumn)
     if (column < 0) return rows
     return rows.sort((left, right) => compareTableValues(left[column], right[column], column === mergedDateColumn) * (sortDescending ? -1 : 1))
-  }, [activeSortColumn, merged.headers, merged.rows, mergedDateColumn, selectedMonth, sortDescending])
+  }, [activeSortColumn, merged.headers, merged.rows, mergedDateColumn, selectedMonth, startDate, endDate, hasDateRange, invalidDateRange, sortDescending])
+  const allTotals = useMemo(() => sumStatementAmounts(allTransactions.headers, allTransactions.rows), [allTransactions.headers, allTransactions.rows])
 
   const changeSort = (header: string) => {
     setSortDescending(current => activeSortColumn === header ? !current : false)
@@ -126,20 +145,60 @@ export function AccountStatementProcessor() {
     updateDocument(document.id, item => ({
       ...item,
       selectedRows: item.selectedRows.map((current, index) => {
-        const month = getMonthKey(item.rows[index]?.[dateColumn])
-        const matchesMonth = selectedMonth === "all" || (selectedMonth === "undated"
-          ? dateColumn < 0 || !month
-          : dateColumn >= 0 && month === selectedMonth)
-        return matchesMonth ? selected : current
+        return matchesActiveDateFilter(item.rows[index]?.[dateColumn], dateColumn) ? selected : current
       }),
     }))
   }
 
   const downloadRows = (headers: string[], rows: StatementCell[][], fileName: string) => {
     if (!headers.length || !rows.length) return
-    const sheet = XLSX.utils.aoa_to_sheet([headers, ...rows.map((row) => row.map(cleanStatementText))])
+    const amountColumns = getStatementAmountColumns(headers)
+    const exportRows = normalizeStatementAmountCells(headers, rows.map(row => row.map(cleanStatementText)))
+    const totals = sumStatementAmounts(headers, exportRows)
+    const sheet = XLSX.utils.aoa_to_sheet([headers, ...exportRows])
+    const lastDataRow = exportRows.length + 1
+    const totalRow = lastDataRow + 2
     const workbook = XLSX.utils.book_new()
     XLSX.utils.book_append_sheet(workbook, sheet, "الكشف المنظف")
+    const hasAmounts = amountColumns.debit.length > 0 || amountColumns.credit.length > 0
+    if (hasAmounts) {
+      const allAmountColumns = [...amountColumns.debit, ...amountColumns.credit]
+      const labelColumn = Math.max(0, Math.min(...allAmountColumns) - 1)
+      const footer = Array.from({ length: headers.length }, () => "" as StatementCell)
+      footer[labelColumn] = "الإجمالي"
+      XLSX.utils.sheet_add_aoa(sheet, [footer], { origin: { r: totalRow - 1, c: 0 } })
+      const sumFormula = (columns: number[], sheetPrefix = "") => columns.length
+        ? `SUM(${columns.map(column => {
+          const letter = XLSX.utils.encode_col(column)
+          return `${sheetPrefix}${letter}2:${sheetPrefix}${letter}${lastDataRow}`
+        }).join(",")})`
+        : "0"
+      const debitFormula = sumFormula(amountColumns.debit)
+      const creditFormula = sumFormula(amountColumns.credit)
+      for (const [columns, total] of [
+        [amountColumns.debit, totals.debit],
+        [amountColumns.credit, totals.credit],
+      ] as const) {
+        for (const column of columns) {
+          const cellAddress = XLSX.utils.encode_cell({ r: totalRow - 1, c: column })
+          const letter = XLSX.utils.encode_col(column)
+          sheet[cellAddress] = { t: "n", v: total, f: `SUM(${letter}2:${letter}${lastDataRow})`, z: "#,##0.00;[Red]-#,##0.00" }
+        }
+      }
+      const summaryDebitFormula = sumFormula(amountColumns.debit, "'الكشف المنظف'!")
+      const summaryCreditFormula = sumFormula(amountColumns.credit, "'الكشف المنظف'!")
+      const summary = XLSX.utils.aoa_to_sheet([
+        ["ملخص كشف الحساب"],
+        ["نوع الإجمالي", "المبلغ"],
+        ["إجمالي المدين", { t: "n", v: totals.debit, f: summaryDebitFormula }],
+        ["إجمالي الدائن", { t: "n", v: totals.credit, f: summaryCreditFormula }],
+        ["الصافي (مدين - دائن)", { t: "n", v: totals.net, f: "B3-B4" }],
+      ])
+      summary.B3.z = "#,##0.00;[Red]-#,##0.00"
+      summary.B4.z = "#,##0.00;[Red]-#,##0.00"
+      summary.B5.z = "#,##0.00;[Red]-#,##0.00"
+      XLSX.utils.book_append_sheet(workbook, summary, "ملخص الحساب")
+    }
     XLSX.writeFile(workbook, fileName)
     setDownloaded(true)
   }
@@ -206,32 +265,11 @@ export function AccountStatementProcessor() {
     downloadRows(merged.headers, rows, "كشف-الحسابات-المنظف.xlsx")
   }
 
-  const downloadVisibleMonth = () => {
-    if (selectedMonth === "all") {
-      download()
-      return
-    }
-    const selectedRows = documents.flatMap(document => {
-      const dateColumn = getTableDateColumn(document.headers)
-      return document.rows.flatMap((row, index) => {
-        if (!document.selectedRows[index]) return []
-        const matchesMonth = selectedMonth === "undated"
-          ? dateColumn < 0 || !getMonthKey(row[dateColumn])
-          : dateColumn >= 0 && getMonthKey(row[dateColumn]) === selectedMonth
-        if (!matchesMonth) return []
-        const mergedRow = Array.from({ length: merged.headers.length }, () => "" as StatementCell)
-        document.headers.forEach((header, columnIndex) => {
-          if (!document.selectedColumns[columnIndex]) return
-          const target = merged.headers.findIndex(item => normalizeTableHeader(item) === normalizeTableHeader(header))
-          if (target >= 0) mergedRow[target] = row[columnIndex] ?? ""
-        })
-        return [mergedRow]
-      })
-    })
-    const column = merged.headers.indexOf(activeSortColumn)
-    if (column >= 0) selectedRows.sort((left, right) => compareTableValues(left[column], right[column], column === mergedDateColumn) * (sortDescending ? -1 : 1))
-    const monthName = selectedMonth === "undated" ? "بدون-تاريخ" : selectedMonth
-    downloadRows(merged.headers, selectedRows, `كشف-الحسابات-${monthName}.xlsx`)
+  const downloadVisiblePeriod = () => {
+    const periodName = hasDateRange
+      ? `من-${startDate || "البداية"}-إلى-${endDate || "النهاية"}`
+      : selectedMonth === "undated" ? "بدون-تاريخ" : selectedMonth
+    downloadRows(merged.headers, visibleMergedRows, `كشف-الحسابات-${periodName}.xlsx`)
   }
 
   return (
@@ -275,14 +313,35 @@ export function AccountStatementProcessor() {
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <button type="button" disabled={!monthOptions.length || selectedMonth === "all" || monthOptions.indexOf(selectedMonth) <= 0} onClick={() => setSelectedMonth(monthOptions[monthOptions.indexOf(selectedMonth) - 1])} aria-label="الشهر السابق" className="rounded-lg border p-2 disabled:opacity-40"><ChevronRight className="h-4 w-4" /></button>
-              <select aria-label="شهر العرض" value={selectedMonth} onChange={event => setSelectedMonth(event.target.value)} className="rounded-lg border bg-white px-3 py-2 text-sm font-semibold">
+              <select aria-label="شهر العرض" value={selectedMonth} onChange={event => { setSelectedMonth(event.target.value); setStartDate(""); setEndDate("") }} className="rounded-lg border bg-white px-3 py-2 text-sm font-semibold">
                 {monthOptions.map(month => <option key={month} value={month}>{month === "undated" ? "حركات بلا تاريخ فعلي" : formatMonthKey(month)}</option>)}
                 <option value="all">كل الأشهر</option>
               </select>
               <button type="button" disabled={!monthOptions.length || selectedMonth === "all" || monthOptions.indexOf(selectedMonth) < 0 || monthOptions.indexOf(selectedMonth) >= monthOptions.length - 1} onClick={() => setSelectedMonth(monthOptions[monthOptions.indexOf(selectedMonth) + 1])} aria-label="الشهر التالي" className="rounded-lg border p-2 disabled:opacity-40"><ChevronLeft className="h-4 w-4" /></button>
+              <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-600">
+                <span>من</span>
+                <input aria-label="من تاريخ" type="date" value={startDate} onChange={event => { setStartDate(event.target.value); setSelectedMonth("all") }} className="min-w-0 bg-transparent text-sm font-semibold text-slate-900 outline-none" />
+              </label>
+              <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-600">
+                <span>إلى</span>
+                <input aria-label="إلى تاريخ" type="date" value={endDate} onChange={event => { setEndDate(event.target.value); setSelectedMonth("all") }} className="min-w-0 bg-transparent text-sm font-semibold text-slate-900 outline-none" />
+              </label>
+              {hasDateRange && <button type="button" onClick={() => { setStartDate(""); setEndDate("") }} className="rounded-lg border px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50">مسح الفترة</button>}
               <span className="rounded-lg bg-cyan-50 px-3 py-2 text-xs font-semibold text-cyan-900">{visibleSelectedCount.toLocaleString("ar")} حركة محددة في العرض</span>
             </div>
+            {invalidDateRange && <p role="alert" className="text-xs font-medium text-rose-700">تاريخ البداية يجب أن يكون قبل تاريخ النهاية أو مساوياً له.</p>}
           </section>
+          {(allTotals.hasDebit || allTotals.hasCredit) && <section aria-label="إجماليات جميع الحركات" className="grid gap-3 sm:grid-cols-3">
+            {[
+              { label: "إجمالي المدين - كل الحركات", value: allTotals.debit, color: "text-sky-800" },
+              { label: "إجمالي الدائن - كل الحركات", value: allTotals.credit, color: "text-emerald-800" },
+              { label: "الصافي - كل الحركات", value: allTotals.net, color: allTotals.net < 0 ? "text-rose-700" : "text-slate-900" },
+            ].map(item => <article key={item.label} className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+              <p className="text-xs font-medium text-slate-500">{item.label}</p>
+              <p className={`mt-2 text-xl font-extrabold tabular-nums ${item.color}`}>{item.value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</p>
+              <p className="mt-1 text-[11px] text-slate-400">لكل الحركات في الملفات المرفوعة، بغض النظر عن الفترة المعروضة أو التحديد</p>
+            </article>)}
+          </section>}
           <section className="space-y-3">
             <div><h2 className="text-lg font-bold">اختر ما تريد الاحتفاظ به من كل ملف</h2><p className="mt-1 text-xs text-slate-500">يُتعرّف على صفحات كشف الأستاذ المتتابعة، وتُستبعد أعمدة الرصيد وأسطر الرصيد السابق والمجموع تلقائياً. المدين والدائن هما مبالغ الحركات.</p></div>
             <div className="flex flex-wrap items-center gap-3">
@@ -328,7 +387,7 @@ export function AccountStatementProcessor() {
           </section>
 
           <section className="overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-sm">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b p-5"><div><h2 className="font-bold">الملف الموحّد</h2><p className="mt-1 text-xs text-slate-500">{documents.length} ملف · {selectedCount} حركة محفوظة · {visibleMergedRows.length} حركة في العرض · الرصيد مستبعد افتراضياً</p></div><div className="flex flex-wrap gap-2"><button onClick={downloadVisibleMonth} disabled={!visibleSelectedCount || !merged.headers.length} className="inline-flex items-center gap-2 rounded-xl border border-emerald-700 px-4 py-2.5 text-sm font-semibold text-emerald-800 disabled:opacity-50"><ArrowDownToLine className="h-4 w-4" />تنزيل الشهر المعروض</button><button onClick={download} disabled={!merged.rows.length || !merged.headers.length} className="inline-flex items-center gap-2 rounded-xl bg-emerald-700 px-5 py-2.5 text-sm font-semibold text-white disabled:opacity-50"><ArrowDownToLine className="h-4 w-4" />تنزيل كل الأشهر</button></div></div>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b p-5"><div><h2 className="font-bold">الملف الموحّد</h2><p className="mt-1 text-xs text-slate-500">{documents.length} ملف · {selectedCount} حركة محفوظة · {visibleMergedRows.length} حركة في العرض · الرصيد مستبعد افتراضياً</p></div><div className="flex flex-wrap gap-2"><button onClick={downloadVisiblePeriod} disabled={!visibleSelectedCount || !merged.headers.length} className="inline-flex items-center gap-2 rounded-xl border border-emerald-700 px-4 py-2.5 text-sm font-semibold text-emerald-800 disabled:opacity-50"><ArrowDownToLine className="h-4 w-4" />تنزيل الفترة المعروضة</button><button onClick={download} disabled={!merged.rows.length || !merged.headers.length} className="inline-flex items-center gap-2 rounded-xl bg-emerald-700 px-5 py-2.5 text-sm font-semibold text-white disabled:opacity-50"><ArrowDownToLine className="h-4 w-4" />تنزيل كل الأشهر</button></div></div>
             {!!merged.headers.length && <div className="max-h-[420px] overflow-auto"><table className="w-full min-w-[760px] border-collapse text-right text-xs"><thead className="sticky top-0 bg-slate-100"><tr>{merged.headers.map((header, index) => <th key={`${header}-${index}`} className="px-4 py-3"><button type="button" onClick={() => changeSort(header)} className="inline-flex items-center gap-1 font-semibold hover:text-cyan-800">{header}{activeSortColumn === header && <span>{sortDescending ? "↓" : "↑"}</span>}</button></th>)}</tr></thead><tbody>{visibleMergedRows.slice(0, 30).map((row, rowIndex) => <tr key={rowIndex} className="border-t"><>{merged.headers.map((header, index) => <td key={`${header}-${index}`} className="px-4 py-3">{cellText(row[index])}</td>)}</></tr>)}</tbody></table>{visibleMergedRows.length === 0 && <p className="p-6 text-center text-xs text-slate-500">لا توجد حركات مطابقة للشهر المحدد.</p>}</div>}
           </section>
         </>}

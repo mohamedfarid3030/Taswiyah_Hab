@@ -10,6 +10,7 @@ import { centralStorageDelete, centralStorageEnabled, centralStorageGet, central
 import { clearStageASourceFiles, getStageASourceFiles } from "../lib/stage-a-source-files";
 import { TASWIYAH_LOGO_PATH } from "../lib/report-branding";
 import { useGlobalLoading } from "./global-loading";
+import type { ViewId } from "./app-sidebar";
 
 const Reconciliation2 = lazy(() => import("./Reconciliation2"));
 
@@ -660,16 +661,25 @@ function savedBankCandidates(match: SavedMatch, rows: BankRow[]): BankRow[] {
 
 function savedCashierCandidates(match: SavedMatch, rows: CashierRow[]): CashierRow[] {
   const reference = actualMovementReference(match.cashierReference ?? "", match.cashierRawName ?? "");
-  return rows.filter(row =>
+  const candidates = rows.filter(row =>
     row.name === match.cashierName &&
     row.type === match.type &&
     (!match.cashierAccountType || row.accountType === match.cashierAccountType) &&
     (match.cashierDate == null || normalizeMovementIdentityDate(row.date) === normalizeMovementIdentityDate(match.cashierDate)) &&
     (match.cashierRawName == null || row.rawName === match.cashierRawName) &&
     (match.cashierAmount == null || Math.abs(row.amount - match.cashierAmount) <= 0.01) &&
-    (!reference || actualMovementReference(row.ref, row.rawName) === reference) &&
-    (!match.cashierIdentity || movementIdentity(row) === match.cashierIdentity)
+    (!reference || actualMovementReference(row.ref, row.rawName) === reference)
   );
+  if (match.cashierDefaultRef) {
+    const stableSourceMatches = candidates.filter(row =>
+      (row.defaultRef === match.cashierDefaultRef || defaultReferenceForRow(row) === match.cashierDefaultRef) &&
+      (match.cashierSessionId == null || (row._fileSessionId ?? 0) === match.cashierSessionId)
+    );
+    if (stableSourceMatches.length) return stableSourceMatches;
+  }
+  return match.cashierIdentity
+    ? candidates.filter(row => movementIdentity(row) === match.cashierIdentity)
+    : candidates;
 }
 
 function resolveSavedMatchPairs(
@@ -698,7 +708,8 @@ function resolveSavedMatchPairs(
 
   return matches.map(match => {
     const cashier = match.cashierIdentity
-      ? unique(cashiersByIdentity.get(match.cashierIdentity))
+      ? unique(cashiersByIdentity.get(match.cashierIdentity)) ??
+        unique(savedCashierCandidates(match, cashiersByNameType.get(JSON.stringify([match.cashierName, match.type])) ?? []))
       : unique(savedCashierCandidates(match, cashiersByNameType.get(JSON.stringify([match.cashierName, match.type])) ?? []));
     const bank = match.bankIdentity
       ? unique(banksByIdentity.get(match.bankIdentity)) ??
@@ -1671,6 +1682,7 @@ function doExport(
   rowNotes: Record<string, string> = {},
   stageAInvoicesParam: StageAResult[] = [],
   stageADatabaseSummaryParam?: StageASummary,
+  exportPlatforms: string[] = [],
 ) {
   const stageADatabaseSummary: StageASummary = stageADatabaseSummaryParam ?? { databaseInvoiceCount: 0, databaseInvoiceTotal: 0, databaseCashTotal: 0, databaseDebtTotal: 0, databaseCardTotal: 0 };
   const wb = XLSX.utils.book_new();
@@ -1844,6 +1856,45 @@ function doExport(
   add("✅ المطابقات (المؤكدة)",
     ["الفاتورة","رقم المستخدم","بيان الحوالة","النوع","مبلغ البنك","مبلغ الفاتورة","الخصم","تاريخ الفاتورة","وقت الفاتورة","اختلاف مبلغ","اختلاف جوال","اختلاف اسم","نوع حساب البنك","نوع حساب الكاشير","اختلاف نوع حساب","اختلاف التاريخ","نوع المطابقة","ملاحظة","درجة التطابق","ملاحظات المحرر","ت.البنك","ت.الكاشير","تاريخ الحفظ"],
     savedRows);
+
+  const transferPlatforms = Array.from(new Set([
+    ...exportPlatforms,
+    ...sourceBankRows.map(row => row.accountType),
+    ...matchedResults.map(row => row.bank.accountType),
+  ].map(platform => String(platform ?? "").trim()).filter(Boolean)));
+  const platformMatchHeaders = [
+    "تصنيف الحوالة","تاريخ الحوالة","بيان الحوالة","مرجع الحوالة","نوع الحركة","اتجاه الحوالة",
+    "مبلغ الحوالة","مدين البنك","دائن البنك","الفاتورة المطابقة","بيان الفاتورة الأصلي",
+    "مرجع الفاتورة","رقم المستخدم","تاريخ الفاتورة","نوع الفاتورة","مبلغ الفاتورة",
+    "مدين الفاتورة","دائن الفاتورة","تصنيف الفاتورة الأصلي","تعديل التصنيف حسب الحوالة",
+    "حالة المطابقة","نوع المطابقة","فرق المبلغ (الحوالة − الفاتورة)","ملاحظة","تاريخ التأكيد",
+  ];
+  for (const platform of transferPlatforms) {
+    const platformTransfers = uniqueTransactionRows([
+      ...sourceBankRows,
+      ...matchedResults.map(row => row.bank),
+    ]).filter(row => row.accountType.trim() === platform);
+    const platformRows = platformTransfers.flatMap(bank => {
+      const matches = matchedResults.filter(row => transactionKey(row.bank) === transactionKey(bank));
+      return (matches.length ? matches : [null]).map(match => {
+        const cashier = match?.cashier;
+        const savedMatch = match?.savedMatch;
+        return [
+          platform, bank.date, bank.description, bank.ref || bank.defaultRef || "—",
+          bank.movementType || "—", bank.type, bank.rawAmount, bank.debit, bank.credit,
+          cashier?.name ?? "", cashier?.rawName ?? "", cashier?.ref || cashier?.defaultRef || "",
+          cashier?.userId || "", cashier?.date ?? "", cashier?.type ?? "", cashier?.matchAmount ?? "",
+          cashier?.debit ?? "", cashier?.credit ?? "", cashier?.accountType || "",
+          cashier && cashier.accountType.trim() !== bank.accountType.trim() ? platform : "",
+          match ? "مطابقة مؤكدة" : "بلا فاتورة مطابقة",
+          savedMatch?.isManual ? "يدوي" : savedMatch ? "تلقائي" : "",
+          cashier ? bank.rawAmount - cashier.matchAmount : "",
+          savedMatch ? cleanReportNote(savedMatch.note) : "", savedMatch?.savedAt ?? "",
+        ];
+      });
+    });
+    add(`${platform} - مطابقات`, platformMatchHeaders, platformRows);
+  }
 
   const matchedDetails = matchedChannelRows(results);
   add("تفصيل المطابقات والقنوات",
@@ -3925,7 +3976,7 @@ function PlatformLoading({ message = "جارٍ تحميل منصة الملفا�
   </div>;
 }
 
-export default function App({ initialPage = "recon2", onSafeActivities }: { initialPage?: PageId; onSafeActivities?: (activities: string[]) => void } = {}) {
+export default function App({ initialPage = "recon2", onSafeActivities, onNavigateToAppSection }: { initialPage?: PageId; onSafeActivities?: (activities: string[]) => void; onNavigateToAppSection?: (section: ViewId) => void } = {}) {
   const [page, setPage] = useState<PageId>(initialPage);
   const [sessionLoaded, setSessionLoaded] = useState(false);
   useGlobalLoading(!sessionLoaded, "جاري استعادة بيانات المطابقة...");
@@ -4004,6 +4055,7 @@ export default function App({ initialPage = "recon2", onSafeActivities }: { init
   const [error, setError]     = useState<string|null>(null);
   const [results, setResults] = useState<MatchResult[]|null>(null);
   const [tab, setTab]         = useState<TabId>("saved");
+  const [confirmedPlatformSummaryOpen, setConfirmedPlatformSummaryOpen] = useState(false);
 
   const [manualGroups, setManualGroups]     = useState<ManualMatchGroup[]>([]);
   const [savedMatches, setSavedMatches]     = useState<SavedMatch[]>([]);
@@ -4791,10 +4843,9 @@ export default function App({ initialPage = "recon2", onSafeActivities }: { init
         (!match.bankAccountType || row.accountType === match.bankAccountType) &&
         (!match.bankDate || normalizeMovementIdentityDate(row.date) === normalizeMovementIdentityDate(match.bankDate))
       );
-      const possibleCashierRows = cashier ? [] : (cashiersByNameType.get(JSON.stringify([match.cashierName, match.type])) ?? []).filter(row =>
-        (!match.cashierAccountType || row.accountType === match.cashierAccountType) &&
-        (match.cashierAmount == null || Math.abs(row.amount - match.cashierAmount) <= 0.01) &&
-        (!match.cashierDate || normalizeMovementIdentityDate(row.date) === normalizeMovementIdentityDate(match.cashierDate))
+      const possibleCashierRows = cashier ? [] : savedCashierCandidates(
+        match,
+        cashiersByNameType.get(JSON.stringify([match.cashierName, match.type])) ?? []
       );
       const bankCandidates = bank ? [bank] : possibleBankRows;
       const cashierCandidates = cashier ? [cashier] : possibleCashierRows;
@@ -4884,6 +4935,221 @@ export default function App({ initialPage = "recon2", onSafeActivities }: { init
     savedMatches, reconciliationCashierRows, activeCashier, cashierSourceRows, heldItems, returnedHeldCashier,
     reconciliationBankRows, activeBank, bankSourceRows, returnedHeldBank, platformNames.jawwal,
   ]);
+  const confirmedPlatformSummary = useMemo(() => {
+    const platformLabels = new Set([
+      platformNames.bank,
+      platformNames.wallet,
+      platformNames.jawwal,
+      ...customPlatforms.map(platform => platform.name),
+      ...cashierSourceRows.map(row => row.accountType),
+      ...bankSourceRows.map(row => row.accountType),
+    ].map(label => String(label ?? "").trim()).filter(Boolean))
+    const summarize = (rows: Array<{ debit: number; credit: number }>) => ({
+      debit: rows.reduce((sum, row) => sum + row.debit, 0),
+      credit: rows.reduce((sum, row) => sum + row.credit, 0),
+      net: rows.reduce((sum, row) => sum + row.debit - row.credit, 0),
+    })
+    const confirmedCashierKeys = new Set(savedRows.map(row => transactionKey(row.cashier)))
+    const confirmedBankKeys = new Set(savedRows.map(row => transactionKey(row.bank)))
+    const confirmedTransfersByInvoice = new Map<string, BankRow[]>()
+    for (const match of savedRows) {
+      const key = transactionKey(match.cashier)
+      const matches = confirmedTransfersByInvoice.get(key)
+      if (matches) matches.push(match.bank)
+      else confirmedTransfersByInvoice.set(key, [match.bank])
+    }
+    return [...platformLabels].map(platform => {
+      const invoiceRows = uniqueTransactionRows(cashierSourceRows.filter(row => (row.accountType || "غير محدد") === platform))
+      const transferRows = uniqueTransactionRows(bankSourceRows.filter(row => (row.accountType || "غير محدد") === platform))
+      const adjustedInvoiceRows = invoiceRows.map(row => {
+        const confirmedTransfers = confirmedTransfersByInvoice.get(transactionKey(row))
+        return confirmedTransfers?.length
+          ? {
+            debit: confirmedTransfers.reduce((sum, transfer) => sum + transfer.debit, 0),
+            credit: confirmedTransfers.reduce((sum, transfer) => sum + transfer.credit, 0),
+          }
+          : { debit: row.debit, credit: row.credit }
+      })
+      const invoices = summarize(invoiceRows)
+      const adjustedInvoices = summarize(adjustedInvoiceRows)
+      const transfers = summarize(transferRows)
+      const confirmedInvoices = invoiceRows.filter(row => confirmedCashierKeys.has(transactionKey(row)))
+      const confirmedTransfers = transferRows.filter(row => confirmedBankKeys.has(transactionKey(row)))
+      const pendingInvoices = invoiceRows.filter(row => !confirmedCashierKeys.has(transactionKey(row)))
+      const pendingTransfers = transferRows.filter(row => !confirmedBankKeys.has(transactionKey(row)))
+      return {
+        platform,
+        invoiceCount: invoiceRows.length,
+        transferCount: transferRows.length,
+        adjustedInvoiceCount: invoiceRows.filter(row => confirmedTransfersByInvoice.has(transactionKey(row))).length,
+        confirmed: {
+          invoiceCount: confirmedInvoices.length,
+          transferCount: confirmedTransfers.length,
+          invoices: summarize(confirmedInvoices),
+          transfers: summarize(confirmedTransfers),
+        },
+        pending: {
+          invoiceCount: pendingInvoices.length,
+          transferCount: pendingTransfers.length,
+          invoices: summarize(pendingInvoices),
+          transfers: summarize(pendingTransfers),
+        },
+        invoices,
+        adjustedInvoices,
+        transfers,
+        difference: {
+          debit: invoices.debit - transfers.debit,
+          credit: invoices.credit - transfers.credit,
+          net: invoices.net - transfers.net,
+        },
+        adjustedDifference: {
+          debit: adjustedInvoices.debit - transfers.debit,
+          credit: adjustedInvoices.credit - transfers.credit,
+          net: adjustedInvoices.net - transfers.net,
+        },
+      }
+    }).sort((a, b) => a.platform.localeCompare(b.platform, "ar"))
+  }, [savedRows, platformNames, customPlatforms, cashierSourceRows, bankSourceRows])
+  const confirmedPlatformOverall = useMemo(() => {
+    const sum = (field: "invoices" | "adjustedInvoices" | "transfers") => confirmedPlatformSummary.reduce((total, item) => ({
+      debit: total.debit + item[field].debit,
+      credit: total.credit + item[field].credit,
+      net: total.net + item[field].net,
+    }), { debit: 0, credit: 0, net: 0 })
+    const sumStatus = (status: "confirmed" | "pending") => {
+      const sumStatusRows = (field: "invoices" | "transfers") => confirmedPlatformSummary.reduce((total, item) => ({
+        debit: total.debit + item[status][field].debit,
+        credit: total.credit + item[status][field].credit,
+        net: total.net + item[status][field].net,
+      }), { debit: 0, credit: 0, net: 0 })
+      return {
+        invoices: sumStatusRows("invoices"),
+        transfers: sumStatusRows("transfers"),
+        invoiceCount: confirmedPlatformSummary.reduce((total, item) => total + item[status].invoiceCount, 0),
+        transferCount: confirmedPlatformSummary.reduce((total, item) => total + item[status].transferCount, 0),
+      }
+    }
+    const invoices = sum("invoices")
+    const adjustedInvoices = sum("adjustedInvoices")
+    const transfers = sum("transfers")
+    return {
+      invoices,
+      adjustedInvoices,
+      transfers,
+      confirmed: sumStatus("confirmed"),
+      pending: sumStatus("pending"),
+      difference: { debit: invoices.debit - transfers.debit, credit: invoices.credit - transfers.credit, net: invoices.net - transfers.net },
+      adjustedDifference: { debit: adjustedInvoices.debit - transfers.debit, credit: adjustedInvoices.credit - transfers.credit, net: adjustedInvoices.net - transfers.net },
+      invoiceCount: confirmedPlatformSummary.reduce((total, item) => total + item.invoiceCount, 0),
+      transferCount: confirmedPlatformSummary.reduce((total, item) => total + item.transferCount, 0),
+      adjustedInvoiceCount: confirmedPlatformSummary.reduce((total, item) => total + item.adjustedInvoiceCount, 0),
+    }
+  }, [confirmedPlatformSummary])
+  const confirmedPlatformSummaryDialog = confirmedPlatformSummaryOpen && (
+    <div role="dialog" aria-modal="true" aria-labelledby="confirmed-platform-summary-title" className="fixed inset-0 z-[100] flex items-center justify-center overflow-y-auto bg-slate-950/60 p-3 sm:p-5">
+      <section className="my-auto flex max-h-[92vh] w-full max-w-7xl flex-col overflow-hidden rounded-3xl bg-white shadow-2xl" dir="rtl">
+        <header className="flex items-start justify-between gap-4 border-b border-slate-100 p-5 sm:p-6">
+          <div>
+            <h2 id="confirmed-platform-summary-title" className="text-xl font-extrabold text-slate-900">إجماليات الفواتير والحوالات حسب المنصة</h2>
+            <p className="mt-1 text-sm text-slate-500">المدين والدائن والصافي والفرق لكل منصة، قبل تأكيد المطابقة وبعد احتساب التعديلات المؤكدة.</p>
+          </div>
+          <button type="button" onClick={() => setConfirmedPlatformSummaryOpen(false)} aria-label="إغلاق" className="rounded-lg p-2 text-slate-500 hover:bg-slate-100"><X className="h-5 w-5" /></button>
+        </header>
+        <div className="overflow-y-auto p-4 sm:p-6">
+          <p className="mb-4 rounded-xl border border-blue-100 bg-blue-50 p-3 text-xs leading-6 text-blue-900">
+            يعرض الملخص كل الفواتير والحوالات المصنفة في الملفات المحمّلة، دون اشتراط المطابقة أو التأكيد. «الفواتير بعد التعديل» تستبدل مبالغ الفواتير المؤكدة بقيم حوالاتها المقابلة فقط؛ وتبقى غير المؤكدة بقيمها الأصلية. لا يغيّر هذا الملخص البيانات الأصلية.
+          </p>
+          <article className="mb-5 rounded-2xl border border-slate-300 bg-slate-50 p-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-bold text-slate-900">إجمالي كل المنصات</h3>
+              <span className="text-xs text-slate-500">{confirmedPlatformOverall.invoiceCount.toLocaleString("ar")} فاتورة · {confirmedPlatformOverall.transferCount.toLocaleString("ar")} حوالة</span>
+            </div>
+            <div className="grid gap-3 md:grid-cols-3">
+              {[
+                { label: "الفواتير الحالية", values: confirmedPlatformOverall.invoices },
+                { label: `الفواتير بعد التعديل (${confirmedPlatformOverall.adjustedInvoiceCount.toLocaleString("ar")} مؤكدة)`, values: confirmedPlatformOverall.adjustedInvoices },
+                { label: "الحوالات", values: confirmedPlatformOverall.transfers },
+              ].map(group => <div key={group.label} className="rounded-xl bg-white p-3">
+                <h4 className="mb-2 text-xs font-bold text-slate-700">{group.label}</h4>
+                <div className="grid grid-cols-3 gap-2 text-xs">
+                  <div><span className="block text-slate-500">مدين</span><strong>{fmtNum(group.values.debit)}</strong></div>
+                  <div><span className="block text-slate-500">دائن</span><strong>{fmtNum(group.values.credit)}</strong></div>
+                  <div><span className="block text-slate-500">صافي</span><strong>{fmtNum(group.values.net)}</strong></div>
+                </div>
+              </div>)}
+            </div>
+            <div className="mt-3 grid gap-3 md:grid-cols-2">
+              {[
+                { label: "المطابقات المؤكدة", values: confirmedPlatformOverall.confirmed, tone: "border-emerald-200 bg-emerald-50/70" },
+                { label: "المنتظر (غير المؤكد)", values: confirmedPlatformOverall.pending, tone: "border-blue-200 bg-blue-50/70" },
+              ].map(status => <section key={status.label} className={`rounded-xl border p-3 ${status.tone}`}>
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <h4 className="text-xs font-bold">{status.label}</h4>
+                  <span className="text-[10px]">{status.values.invoiceCount.toLocaleString("ar")} فاتورة · {status.values.transferCount.toLocaleString("ar")} حوالة</span>
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {[
+                    { label: "الفواتير", values: status.values.invoices },
+                    { label: "الحوالات", values: status.values.transfers },
+                  ].map(group => <div key={group.label} className="rounded-lg bg-white/80 p-2 text-[11px]">
+                    <strong>{group.label}</strong>
+                    <div className="mt-1 grid grid-cols-3 gap-1"><span>مدين <b>{fmtNum(group.values.debit)}</b></span><span>دائن <b>{fmtNum(group.values.credit)}</b></span><span>صافي <b>{fmtNum(group.values.net)}</b></span></div>
+                  </div>)}
+                </div>
+              </section>)}
+            </div>
+            <div className="mt-3 grid gap-2 sm:grid-cols-2">
+              <div className="rounded-xl bg-white p-3 text-xs"><h4 className="mb-2 font-bold">الفرق الحالي (فواتير − حوالات)</h4><div className="grid grid-cols-3 gap-2"><span>مدين: <b>{fmtNum(confirmedPlatformOverall.difference.debit)}</b></span><span>دائن: <b>{fmtNum(confirmedPlatformOverall.difference.credit)}</b></span><span>صافي: <b>{fmtNum(confirmedPlatformOverall.difference.net)}</b></span></div></div>
+              <div className="rounded-xl bg-emerald-50 p-3 text-xs"><h4 className="mb-2 font-bold text-emerald-900">الفرق بعد التعديل</h4><div className="grid grid-cols-3 gap-2"><span>مدين: <b>{fmtNum(confirmedPlatformOverall.adjustedDifference.debit)}</b></span><span>دائن: <b>{fmtNum(confirmedPlatformOverall.adjustedDifference.credit)}</b></span><span>صافي: <b>{fmtNum(confirmedPlatformOverall.adjustedDifference.net)}</b></span></div></div>
+            </div>
+          </article>
+          <div className="grid gap-3 lg:grid-cols-2">
+            {confirmedPlatformSummary.map(item => <article key={item.platform} className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
+                <h3 className="font-bold text-slate-900">{item.platform}</h3>
+                <span className="text-[11px] text-slate-500">{item.invoiceCount.toLocaleString("ar")} فاتورة · {item.transferCount.toLocaleString("ar")} حوالة · {item.adjustedInvoiceCount.toLocaleString("ar")} معدّلة</span>
+              </div>
+              <div className="grid gap-2 sm:grid-cols-3">
+                {[
+                  { label: "الفواتير الحالية", values: item.invoices, tone: "bg-blue-50" },
+                  { label: "الفواتير بعد التعديل", values: item.adjustedInvoices, tone: "bg-emerald-50" },
+                  { label: "الحوالات", values: item.transfers, tone: "bg-violet-50" },
+                ].map(group => <div key={group.label} className={`rounded-xl p-3 ${group.tone}`}>
+                  <h4 className="mb-2 text-[11px] font-bold text-slate-700">{group.label}</h4>
+                  <div className="space-y-1 text-xs"><div className="flex justify-between gap-2"><span>مدين</span><b>{fmtNum(group.values.debit)}</b></div><div className="flex justify-between gap-2"><span>دائن</span><b>{fmtNum(group.values.credit)}</b></div><div className="flex justify-between gap-2 border-t border-slate-300/60 pt-1"><span>صافي</span><b>{fmtNum(group.values.net)}</b></div></div>
+                </div>)}
+              </div>
+              <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                {[
+                  { label: "المؤكدة", values: item.confirmed, tone: "border-emerald-200 bg-emerald-50/70" },
+                  { label: "المنتظر", values: item.pending, tone: "border-blue-200 bg-blue-50/70" },
+                ].map(status => <section key={status.label} className={`rounded-xl border p-3 ${status.tone}`}>
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <h4 className="text-[11px] font-bold">{status.label}</h4>
+                    <span className="text-[10px]">{status.values.invoiceCount.toLocaleString("ar")} فاتورة · {status.values.transferCount.toLocaleString("ar")} حوالة</span>
+                  </div>
+                  <div className="space-y-2">
+                    {[
+                      { label: "الفواتير", values: status.values.invoices },
+                      { label: "الحوالات", values: status.values.transfers },
+                    ].map(group => <div key={group.label} className="rounded-lg bg-white/80 p-2 text-[10px]">
+                      <strong>{group.label}</strong>
+                      <div className="mt-1 grid grid-cols-3 gap-1"><span>مدين <b>{fmtNum(group.values.debit)}</b></span><span>دائن <b>{fmtNum(group.values.credit)}</b></span><span>صافي <b>{fmtNum(group.values.net)}</b></span></div>
+                    </div>)}
+                  </div>
+                </section>)}
+              </div>
+              <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                <div className="rounded-xl border border-amber-100 bg-amber-50/70 p-3 text-xs"><h4 className="mb-2 font-bold text-amber-900">الفرق الحالي (فواتير − حوالات)</h4><div className="space-y-1"><div className="flex justify-between"><span>مدين</span><b>{fmtNum(item.difference.debit)}</b></div><div className="flex justify-between"><span>دائن</span><b>{fmtNum(item.difference.credit)}</b></div><div className="flex justify-between border-t border-amber-200 pt-1"><span>صافي</span><b>{fmtNum(item.difference.net)}</b></div></div></div>
+                <div className="rounded-xl border border-emerald-100 bg-emerald-50/70 p-3 text-xs"><h4 className="mb-2 font-bold text-emerald-900">الفرق بعد التعديل</h4><div className="space-y-1"><div className="flex justify-between"><span>مدين</span><b>{fmtNum(item.adjustedDifference.debit)}</b></div><div className="flex justify-between"><span>دائن</span><b>{fmtNum(item.adjustedDifference.credit)}</b></div><div className="flex justify-between border-t border-emerald-200 pt-1"><span>صافي</span><b>{fmtNum(item.adjustedDifference.net)}</b></div></div></div>
+              </div>
+            </article>)}
+            {!confirmedPlatformSummary.length && <p className="rounded-xl border border-dashed p-8 text-center text-sm text-slate-500">لا توجد حركات مصنفة في الملفات المحمّلة بعد.</p>}
+          </div>
+        </div>
+      </section>
+    </div>
+  )
   const pendingRows = useMemo(
     () => (results?.filter(r => r.type === "pending") as any[] ?? []).sort((a,b) =>
       (b.matchScore ?? 0) - (a.matchScore ?? 0) ||
@@ -6104,6 +6370,14 @@ export default function App({ initialPage = "recon2", onSafeActivities }: { init
     (nonReconBankTypeFilter === "merchant" && reason === "عمولات المشتريات والتجار") ||
     (nonReconBankTypeFilter === "other" && reason !== "عمولات المشتريات والتجار")
   );
+  const visibleMerchantRows = visibleFilteredNonReconciliationBankRows.filter(({ reason }) =>
+    reason === "عمولات المشتريات والتجار"
+  );
+  const visibleMerchantTotals = visibleMerchantRows.reduce((totals, { bank }) => ({
+    amount: totals.amount + bank.rawAmount,
+    debit: totals.debit + bank.debit,
+    credit: totals.credit + bank.credit,
+  }), { amount: 0, debit: 0, credit: 0 });
   const merchantHeldBankItems = heldItems.filter(item =>
     item.kind === "bank" && isMerchantPurchaseDescription((item.data as BankRow).description)
   );
@@ -6928,7 +7202,7 @@ export default function App({ initialPage = "recon2", onSafeActivities }: { init
   }
 
   if (page === "recon2") {
-    return <Suspense fallback={<PlatformLoading />}><Reconciliation2 projectSourceFiles={activeProjectSourceFiles} onClearAllSession={handleClearSession} onSafeActivities={onSafeActivities} onOpenInvoiceReference={handleOpenStageAInvoiceReference} onBack={() => setPage("main")} onStageBToMain={() => setPage("stageBChoice")} onStageAToMain={(results, summary) => {
+    return <Suspense fallback={<PlatformLoading />}><Reconciliation2 projectSourceFiles={activeProjectSourceFiles} onNavigateToAppSection={onNavigateToAppSection} onClearAllSession={handleClearSession} onSafeActivities={onSafeActivities} onOpenInvoiceReference={handleOpenStageAInvoiceReference} onBack={() => setPage("main")} onStageBToMain={() => setPage("stageBChoice")} onStageAToMain={(results, summary) => {
       const transferred = results;
       setStageAInvoices(previous => {
         const transferredKeys = new Set(transferred.map(result => `${result.source}:${result.id}`));
@@ -7066,6 +7340,7 @@ export default function App({ initialPage = "recon2", onSafeActivities }: { init
   return (
     <div dir="rtl" className="min-h-screen bg-background text-foreground p-6">
       {referenceLocatorDialog}
+      {confirmedPlatformSummaryDialog}
       <div className="max-w-6xl mx-auto space-y-5">
 
         {toast && <div className="fixed bottom-5 left-5 z-50 flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-3 text-sm text-white shadow-xl"><Check className="h-4 w-4 text-green-300" />{toast}</div>}
@@ -7131,6 +7406,10 @@ export default function App({ initialPage = "recon2", onSafeActivities }: { init
               className="flex items-center gap-2 px-4 py-2 bg-green-600 text-white rounded-lg text-sm font-medium hover:bg-green-700 transition-colors">
               <Save className="w-4 h-4"/>المطابقة اليدوية (تؤكد فوراً)
             </button>
+            {activeFileImports === 0 && hasLoadedFiles && <button type="button" onClick={() => setConfirmedPlatformSummaryOpen(true)} aria-haspopup="dialog"
+              className="flex items-center gap-2 rounded-lg border border-violet-200 bg-violet-50 px-4 py-2 text-sm font-medium text-violet-800 hover:bg-violet-100">
+              <BarChart3 className="h-4 w-4" />إجماليات المنصات
+            </button>}
             <button onClick={() => setPage("upload")}
               className="flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2 text-sm font-medium text-blue-800 hover:bg-blue-100">
               <Upload className="h-4 w-4"/>رفع وإدارة الملفات
@@ -7204,6 +7483,9 @@ export default function App({ initialPage = "recon2", onSafeActivities }: { init
           <div role="status" className="flex items-center gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
             <Check className="h-5 w-5 shrink-0" />
             <span className="flex-1">انتهى تجهيز الملفات المحمّلة. يمكنك الآن الانتقال إلى المطابقة العامة.</span>
+            <button type="button" onClick={() => setConfirmedPlatformSummaryOpen(true)} aria-haspopup="dialog" className="shrink-0 rounded-lg border border-violet-300 bg-white px-4 py-2 font-semibold text-violet-800 hover:bg-violet-50">
+              إجماليات المنصات
+            </button>
             <button type="button" onClick={() => { setTab("saved"); setPage("main"); }} className="shrink-0 rounded-lg bg-emerald-700 px-4 py-2 font-semibold text-white hover:bg-emerald-800">
               اذهب للمطابقة العامة
             </button>
@@ -7717,7 +7999,8 @@ export default function App({ initialPage = "recon2", onSafeActivities }: { init
                     results ?? [], savedMatches, visaItems, heldItems,
                     reportBankRows, reportCashierRows, buildResumeData(),
                     nonReconciliationBankRows.map(({ bank }) => bank), bankSplits, cutoffBatches, clearingGroups, activeCashier, activeBank, rowNotes,
-                    stageAInvoices, stageADatabaseSummary
+                    stageAInvoices, stageADatabaseSummary,
+                    [platformNames.bank, platformNames.wallet, platformNames.jawwal, ...customPlatforms.map(platform => platform.name)]
                   );
                 } catch (e) {
                   console.error("فشل تصدير الملف:", e);
@@ -7765,6 +8048,10 @@ export default function App({ initialPage = "recon2", onSafeActivities }: { init
               {tab === "saved" && (
                 <>
                 <div className="flex flex-wrap items-center gap-2 border-b bg-card px-3 py-2.5">
+                  <button type="button" onClick={() => setConfirmedPlatformSummaryOpen(true)} aria-haspopup="dialog"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100">
+                    <BarChart3 className="h-3.5 w-3.5" />إجماليات المؤكدة والمنصات
+                  </button>
                   <button
                     type="button"
                     onClick={() => setSelectedSavedIds(new Set(visibleSavedRows.map(row => (row.savedMatch as SavedMatch).id)))}
@@ -7983,6 +8270,10 @@ export default function App({ initialPage = "recon2", onSafeActivities }: { init
                   {pendingRows.length > 0 && (
                     <div className="flex items-center gap-3 px-4 py-2.5 bg-indigo-50/60 border-b border-indigo-100 flex-wrap">
                       <span className="text-xs text-indigo-800">إعادة المطابقة بتفحص المنتظرة، تفك ربط الضعيفة وتعيد فرزها</span>
+                      <button type="button" onClick={() => setConfirmedPlatformSummaryOpen(true)} aria-haspopup="dialog"
+                        className="flex items-center gap-1.5 rounded-lg border border-blue-200 bg-white px-3 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100">
+                        <BarChart3 className="h-3.5 w-3.5" />إجماليات المنتظر والمنصات
+                      </button>
                       <button onClick={handleRetryMatch}
                         className="mr-auto flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-xs font-medium hover:bg-indigo-700 transition-colors">
                         🔄 إعادة المطابقة
@@ -8704,6 +8995,14 @@ export default function App({ initialPage = "recon2", onSafeActivities }: { init
                       نقل المحدد إلى المعلّقات ({selectedNonReconBankKeys.size})
                     </button>
                   </div>
+                  {nonReconBankTypeFilter === "merchant" && (
+                    <div className="grid gap-3 border-b bg-amber-50/60 px-4 py-3 text-xs sm:grid-cols-4">
+                      <div><span className="text-amber-800">عدد الحركات الظاهرة</span><strong className="mr-2 font-mono">{visibleMerchantRows.length.toLocaleString("ar")}</strong></div>
+                      <div><span className="text-amber-800">إجمالي مشتريات عمولة التجار</span><strong className="mr-2 font-mono">{fmtNum(visibleMerchantTotals.amount)} ₪</strong></div>
+                      <div><span className="text-amber-800">إجمالي المدين</span><strong className="mr-2 font-mono">{fmtNum(visibleMerchantTotals.debit)} ₪</strong></div>
+                      <div><span className="text-amber-800">إجمالي الدائن</span><strong className="mr-2 font-mono">{fmtNum(visibleMerchantTotals.credit)} ₪</strong></div>
+                    </div>
+                  )}
                   <table className="w-full text-sm">
                     <thead><tr className="bg-muted text-xs">
                       <th className="px-3 py-2.5 text-right">تحديد</th>

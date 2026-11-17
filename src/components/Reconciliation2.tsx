@@ -7,6 +7,7 @@ import { clearStageASourceFiles, saveStageASourceFiles } from "../lib/stage-a-so
 import { fetchStoredFile } from "../lib/central-storage";
 import { cleanStatementText, removeStatementBalances, type StatementCell } from "../lib/account-statement-processor";
 import { useGlobalLoading } from "./global-loading";
+import type { ViewId } from "./app-sidebar";
 import {
   Upload, FileSpreadsheet, Download, ChevronDown, X,
   Check, ChevronLeft, CreditCard,
@@ -2069,6 +2070,7 @@ function StageCPlatform({ invoices, pendingBankInputs, onBack, onTransferToD, on
   const [results, setResults] = useState<StageCMatch[]>([]);
   const stageCDataLoaded = useRef(false);
   const [page, setPage] = useState(1);
+  const [resultFilter, setResultFilter] = useState<"all" | "unmatched-invoices" | "unmatched-sony">("all");
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     storageGet<any>("stage_c_platform_session", null).then(session => {
@@ -2232,10 +2234,17 @@ function StageCPlatform({ invoices, pendingBankInputs, onBack, onTransferToD, on
     setPage(1);
     setError(null);
   };
+  const unmatchedInvoices = results.filter(result => result.kind === "invoice" && !result.matched);
+  const unmatchedSony = results.filter(result => result.kind === "sony-only");
+  const visibleResults = resultFilter === "unmatched-invoices"
+    ? unmatchedInvoices
+    : resultFilter === "unmatched-sony"
+      ? unmatchedSony
+      : results;
   const pageSize = 20;
-  const totalPages = Math.max(1, Math.ceil(results.length / pageSize));
+  const totalPages = Math.max(1, Math.ceil(visibleResults.length / pageSize));
   const currentPage = Math.min(page, totalPages);
-  const pagedResults = results.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+  const pagedResults = visibleResults.slice((currentPage - 1) * pageSize, currentPage * pageSize);
   const exportStageC = () => {
     const workbook = XLSX.utils.book_new();
     const sheet = XLSX.utils.aoa_to_sheet([
@@ -2256,6 +2265,23 @@ function StageCPlatform({ invoices, pendingBankInputs, onBack, onTransferToD, on
     sheet["!autofilter"] = { ref: sheet["!ref"] || "A1:I1" };
     sheet["!rows"] = [{ hpt: 26 }];
     XLSX.utils.book_append_sheet(workbook, sheet, "مطابقة فيزا");
+    const unmatchedRows = (items: StageCMatch[]) => items.map(result => [
+      result.kind === "invoice" ? result.invoice.name : result.sonyName,
+      result.sonyVisa || stageAVisaNumber(result.invoice.originalName),
+      result.kind === "invoice" ? result.invoice.amount : "",
+      result.sonyName || "",
+      result.sonyAmount || "",
+      result.authNumber,
+      result.issue,
+    ]);
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([
+      ["الزبون / الفاتورة", "رقم الفيزا", "مبلغ الفاتورة", "بيان سوني", "مبلغ سوني", "رقم التفويض", "الملاحظة"],
+      ...unmatchedRows(unmatchedInvoices),
+    ]), "فواتير بلا حركة سوني");
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([
+      ["بيان حركة سوني", "رقم الفيزا", "مبلغ الحركة", "رقم التفويض", "الملاحظة"],
+      ...unmatchedSony.map(result => [result.sonyName, result.sonyVisa, result.sonyAmount, result.authNumber, result.issue]),
+    ]), "حركات سوني بلا فاتورة");
     XLSX.writeFile(workbook, "مطابقة_الفيزا_مع_سوني.xlsx");
   };
   return <div dir="rtl" className="min-h-screen bg-slate-50 p-6 text-slate-900"><div className="mx-auto max-w-6xl space-y-5">
@@ -2302,8 +2328,15 @@ function StageCPlatform({ invoices, pendingBankInputs, onBack, onTransferToD, on
     {!!results.length && <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
       <div className="border-b bg-slate-50 px-4 py-3 text-sm font-bold">
         فواتير مطابقة: {results.filter(result => result.kind === "invoice" && result.matched).length}
-        {" · "}فواتير بلا مطابقة: {results.filter(result => result.kind === "invoice" && !result.matched).length}
-        {" · "}حركات سوني زائدة: {results.filter(result => result.kind === "sony-only").length}
+        {" · "}فواتير بلا حركة سوني: {unmatchedInvoices.length}
+        {" · "}حركات سوني بلا فاتورة: {unmatchedSony.length}
+      </div>
+      <div className="flex flex-wrap gap-2 border-b p-3">
+        {([
+          ["all", `كل النتائج (${results.length})`],
+          ["unmatched-invoices", `فواتير بلا حركة سوني (${unmatchedInvoices.length})`],
+          ["unmatched-sony", `حركات سوني بلا فاتورة (${unmatchedSony.length})`],
+        ] as const).map(([filter, label]) => <button key={filter} type="button" onClick={() => { setResultFilter(filter); setPage(1); }} className={`rounded-lg px-3 py-2 text-xs font-semibold ${resultFilter === filter ? "bg-cyan-800 text-white" : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"}`}>{label}</button>)}
       </div>
       <div className="overflow-x-auto"><table className="w-full text-sm"><thead className="bg-slate-100 text-xs"><tr><th className="p-3 text-right">نوع السجل</th><th className="p-3 text-right">رقم الفيزا / بيان سوني</th><th className="p-3 text-right">رقم الفيزا</th><th className="p-3 text-right">مبلغ الفاتورة</th><th className="p-3 text-right">مبلغ سوني</th><th className="p-3 text-right">رقم التفويض</th><th className="p-3 text-right">بيان سوني</th><th className="p-3 text-right">الحالة</th></tr></thead><tbody>
         {pagedResults.map(result => <tr key={`${result.kind}-${result.invoice.source}-${result.invoice.id}`} className="border-t">
@@ -2329,8 +2362,8 @@ function StageCPlatform({ invoices, pendingBankInputs, onBack, onTransferToD, on
 }
 
 // ─── Main Component ───────────────────────────────────────────────────────────
-export default function Reconciliation2({ onBack, onStageAToMain, onStageBToMain, onSafeActivities, onOpenInvoiceReference, onClearAllSession, visaInvoices = [], initialStageDBankInputs = [], initialStage = "hub", projectSourceFiles = [] }: { onBack: () => void; onStageAToMain?: (results: StageAResult[], summary?: StageASummary) => void; onStageBToMain?: () => void; onSafeActivities?: (activities: string[]) => void; onOpenInvoiceReference?: (invoice: StageAResult) => boolean; onClearAllSession?: () => void; visaInvoices?: StageAResult[]; initialStageDBankInputs?: StageDBankInput[]; initialStage?: "hub" | "stageA" | "stageB" | "stageC" | "stageD" | "stageF"; projectSourceFiles?: SavedProjectSourceFile[] }) {
-  const [stagePage, setStagePage] = useState<"hub" | "stageA" | "stageB" | "stageC" | "stageD" | "stageF">(initialStage);
+export default function Reconciliation2({ onBack, onStageAToMain, onStageBToMain, onSafeActivities, onOpenInvoiceReference, onClearAllSession, onNavigateToAppSection, visaInvoices = [], initialStageDBankInputs = [], initialStage = "hub", projectSourceFiles = [] }: { onBack: () => void; onStageAToMain?: (results: StageAResult[], summary?: StageASummary) => void; onStageBToMain?: () => void; onSafeActivities?: (activities: string[]) => void; onOpenInvoiceReference?: (invoice: StageAResult) => boolean; onClearAllSession?: () => void; onNavigateToAppSection?: (section: ViewId) => void; visaInvoices?: StageAResult[]; initialStageDBankInputs?: StageDBankInput[]; initialStage?: "hub" | "stageA" | "stageB" | "stageC" | "stageD" | "stageF"; projectSourceFiles?: SavedProjectSourceFile[] }) {
+  const [stagePage, setStagePage] = useState<"hub" | "stageA" | "stageB" | "stageC" | "stageD" | "stageF" | "customers" | "accounts" | "archive" | "fuel" | "transfers" | "reconciliation" | "other">(initialStage);
   const [stageDMatches, setStageDMatches] = useState<StageCMatch[]>([]);
   const [stageDPending, setStageDPending] = useState<StageDBankInput[]>(initialStageDBankInputs);
   const [stageBInvoices, setStageBInvoices] = useState<StageAResult[]>([]);
@@ -3043,6 +3076,96 @@ export default function Reconciliation2({ onBack, onStageAToMain, onStageBToMain
       <div className="rounded-xl border border-blue-200 bg-blue-50 p-4 text-xs leading-6 text-blue-900">يتم استخراج رقم البطاقة، المبلغ، رقم التفويض، الوقت والتاريخ، نوع البطاقة، ورقم تعريف وتسلسل الحركة، مع إضافة بيانات المتجر والجهاز والمخرج إلى ملف Excel.</div>
     </div></div>;
   }
+  const appSections = {
+    customers: {
+      title: "E — الزبائن",
+      description: "دليل الزبائن ومراجعة أرصدتهم.",
+      items: [
+        { section: "customers", title: "دليل الزبائن", description: "إضافة الزبائن ومراجعة أرقامهم وبياناتهم.", color: "bg-blue-600", text: "text-blue-700" },
+        { section: "customerBalances", title: "أرصدة الزبائن", description: "رفع كشف Excel أو PDF وتحديث الأرصدة ومراجعتها.", color: "bg-emerald-600", text: "text-emerald-700" },
+      ],
+    },
+    accounts: {
+      title: "الحسابات",
+      description: "الصندوق والحسابات والتقارير.",
+      items: [
+        { section: "cashbox", title: "الصندوق المالي", description: "إدارة الصناديق والحركات المالية.", color: "bg-emerald-600", text: "text-emerald-700" },
+        { section: "accounts", title: "دليل الحسابات", description: "إدارة الحسابات والقيود وأرصدة الأطراف.", color: "bg-blue-600", text: "text-blue-700" },
+        { section: "suppliers", title: "دليل الموردين", description: "إدارة أرقام الموردين وبياناتهم.", color: "bg-amber-600", text: "text-amber-700" },
+        { section: "weeklyReport", title: "التقرير الشامل", description: "عرض ملخص التقارير المالية والأسبوعية.", color: "bg-indigo-600", text: "text-indigo-700" },
+      ],
+    },
+    archive: {
+      title: "الأرشفة",
+      description: "الملفات والصور المرفوعة وأرشيف البيانات.",
+      items: [
+        { section: "files", title: "ملفاتي — أرشيف الملفات والصور", description: "عرض وتنزيل الملفات والصور المحفوظة في حسابك.", color: "bg-violet-600", text: "text-violet-700" },
+        { section: "ingestion", title: "مركز رفع البيانات", description: "رفع كشوفات البيانات وتنظيمها ومعاينتها.", color: "bg-cyan-600", text: "text-cyan-700" },
+      ],
+    },
+    fuel: {
+      title: "المحروقات والموظفون",
+      description: "متابعة المحروقات والرواتب والحضور.",
+      items: [
+        { section: "fuel", title: "منصة المحروقات", description: "إدارة الوارد والمسحوبات والأرصدة.", color: "bg-cyan-600", text: "text-cyan-700" },
+        { section: "payroll", title: "كشف الرواتب", description: "إدارة الرواتب وكشوف الموظفين.", color: "bg-emerald-600", text: "text-emerald-700" },
+        { section: "attendance", title: "الحضور والانصراف", description: "متابعة حضور الموظفين وانصرافهم.", color: "bg-blue-600", text: "text-blue-700" },
+      ],
+    },
+    transfers: {
+      title: "الحوالات والفواتير",
+      description: "إدارة الحوالات وفواتير البيع.",
+      items: [
+        { section: "transfers", title: "منصة الحوالات", description: "متابعة الحوالات وحركاتها.", color: "bg-blue-600", text: "text-blue-700" },
+        { section: "salesInvoice", title: "منصة الفواتير", description: "إصدار وإدارة الفواتير.", color: "bg-emerald-600", text: "text-emerald-700" },
+      ],
+    },
+    reconciliation: {
+      title: "أدوات تسوية هب",
+      description: "مجموعة أدوات المطابقة والتسوية.",
+      items: [
+        { section: "batchCutoff", title: "أداة تجميع فترة التعطل", description: "تجميع الحركات خلال فترات توقف النظام.", color: "bg-blue-600", text: "text-blue-700" },
+        { section: "clearing", title: "شاشة تسكير السندات", description: "تنظيم وتسوية السندات المفتوحة.", color: "bg-emerald-600", text: "text-emerald-700" },
+        { section: "report", title: "تقرير الفروقات", description: "مراجعة الحركات والفروقات غير المسوّاة.", color: "bg-amber-600", text: "text-amber-700" },
+        { section: "manual", title: "المطابقة اليدوية", description: "مطابقة الحوالات والفواتير يدوياً.", color: "bg-indigo-600", text: "text-indigo-700" },
+        { section: "assistant", title: "مساعد المطابقة", description: "اقتراح ومراجعة المطابقات.", color: "bg-violet-600", text: "text-violet-700" },
+        { section: "splitTool", title: "تسوية حوالات وفواتير متعددة", description: "توزيع حوالة على عدة فواتير أو العكس.", color: "bg-slate-700", text: "text-slate-700" },
+      ],
+    },
+    other: {
+      title: "أدوات مساندة",
+      description: "معالجة الكشوفات والمستندات والملاحظات.",
+      items: [
+        { section: "processor", title: "معالج كشوفات الحسابات", description: "قراءة وتنظيم كشوفات الحسابات.", color: "bg-blue-600", text: "text-blue-700" },
+        { section: "documentStudio", title: "المستندات الذكية", description: "استخراج المعلومات من المستندات وتجهيزها.", color: "bg-emerald-600", text: "text-emerald-700" },
+        { section: "customerNotes", title: "ملاحظات وتذكيرات", description: "تنظيم الملاحظات والمهام ومواعيد التذكير.", color: "bg-amber-600", text: "text-amber-700" },
+      ],
+    },
+  } satisfies Record<string, { title: string; description: string; items: Array<{ section: ViewId; title: string; description: string; color: string; text: string }> }>
+
+  if (stagePage in appSections) {
+    const section = appSections[stagePage as keyof typeof appSections]
+    return <div dir="rtl" className="min-h-screen bg-slate-50 p-6 text-slate-900">
+      <div className="mx-auto max-w-6xl space-y-6">
+        <button type="button" onClick={() => setStagePage("hub")} className="flex items-center gap-1 text-sm text-slate-600 hover:text-slate-900"><ChevronLeft className="h-4 w-4" />العودة إلى الصفحة الرئيسية</button>
+        <header className="rounded-2xl border border-slate-200 bg-white p-6 text-center shadow-sm">
+          <h1 className="text-2xl font-bold">{section.title}</h1>
+          <p className="mt-2 text-sm text-slate-600">{section.description}</p>
+        </header>
+        <section className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          {section.items.map((item, index) => <button key={item.section} type="button" onClick={() => onNavigateToAppSection?.(item.section)} disabled={!onNavigateToAppSection}
+            className="group flex min-h-36 items-center gap-5 rounded-2xl border border-slate-200 bg-white p-5 text-right shadow-sm transition-all hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-md disabled:cursor-not-allowed disabled:opacity-60">
+            <span className={`flex h-14 w-14 shrink-0 items-center justify-center rounded-xl ${item.color} text-xl font-black text-white shadow-sm`}>{index + 1}</span>
+            <span className="min-w-0 flex-1">
+              <span className={`mb-1 block text-base font-bold ${item.text}`}>{item.title}</span>
+              <span className="block text-xs leading-6 text-slate-500">{item.description}</span>
+              <span className={`mt-2 block text-xs font-semibold ${item.text}`}>فتح القسم ←</span>
+            </span>
+          </button>)}
+        </section>
+      </div>
+    </div>;
+  }
 
   return (
     <div dir="rtl" className="min-h-screen bg-slate-50 text-slate-900 p-6">
@@ -3081,9 +3204,16 @@ export default function Reconciliation2({ onBack, onStageAToMain, onStageBToMain
             { id: "stage-b", code: "B", title: "المطابقة الذكية للفواتير والحوالات", description: "فتح أداة مطابقة الفواتير والحوالات.", color: "bg-emerald-600", text: "text-emerald-600" },
             { id: "stage-c", code: "C", title: "مطابقة السوني كاشير (فيزا)", description: "مطابقة العمليات المعلقة واسترجاع أرقام التفويض مع بيانات الفيزا.", color: "bg-amber-600", text: "text-amber-600" },
             { id: "stage-d", code: "D", title: "مطابقة الفيزا — المرحلة الثانية", description: "مطابقة أرقام الفيزا المؤكدة مع الحوالات البنكية المعلقة.", color: "bg-indigo-600", text: "text-indigo-600" },
+            { id: "stage-e", code: "E", title: "الزبائن", description: "دليل الزبائن وأرصدة الزبائن.", color: "bg-violet-600", text: "text-violet-600" },
+            { id: "accounts", code: "ح", title: "الحسابات", description: "الصندوق المالي ودليل الحسابات والتقرير الشامل.", color: "bg-cyan-700", text: "text-cyan-700" },
+            { id: "archive", code: "أ", title: "الأرشفة", description: "ملفاتي للصور والملفات ومركز رفع البيانات.", color: "bg-violet-700", text: "text-violet-700" },
+            { id: "fuel", code: "م", title: "المحروقات والموظفون", description: "منصة المحروقات وكشف الرواتب والحضور والانصراف.", color: "bg-emerald-700", text: "text-emerald-700" },
+            { id: "transfers", code: "ف", title: "الحوالات والفواتير", description: "منصة الحوالات ومنصة الفواتير.", color: "bg-blue-700", text: "text-blue-700" },
+            { id: "reconciliation", code: "ت", title: "أدوات تسوية هب", description: "أدوات المطابقة وتسوية الحركات.", color: "bg-amber-700", text: "text-amber-700" },
+            { id: "other", code: "أد", title: "أدوات مساندة", description: "معالج الكشوفات والمستندات والملاحظات.", color: "bg-slate-700", text: "text-slate-700" },
             { id: "stage-f", code: "F", title: "تحويل إيصال SoftPOS إلى Excel", description: "لصق نص الإيصال وتحويل الحركات وأرقام البطاقات والتفويض إلى ملف سوني جاهز.", color: "bg-slate-700", text: "text-slate-700" },
           ].map(stage => (
-            <button key={stage.id} onClick={() => stage.id === "stage-a" ? setStagePage("stageA") : stage.id === "stage-b" ? (onStageBToMain ? onStageBToMain() : onBack()) : stage.id === "stage-c" ? setStagePage("stageC") : stage.id === "stage-d" ? setStagePage("stageD") : setStagePage("stageF")}
+            <button key={stage.id} onClick={() => stage.id === "stage-a" ? setStagePage("stageA") : stage.id === "stage-b" ? (onStageBToMain ? onStageBToMain() : onBack()) : stage.id === "stage-c" ? setStagePage("stageC") : stage.id === "stage-d" ? setStagePage("stageD") : stage.id === "stage-e" ? setStagePage("customers") : stage.id === "stage-f" ? setStagePage("stageF") : setStagePage(stage.id as "accounts" | "archive" | "fuel" | "transfers" | "reconciliation" | "other")}
               className="group flex min-h-36 items-center gap-5 rounded-2xl border border-slate-200 bg-white p-5 text-right shadow-sm transition-all hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-md">
               <span className={`flex h-14 w-14 shrink-0 items-center justify-center rounded-xl ${stage.color} text-xl font-black text-white shadow-sm`}>{stage.code}</span>
               <span className="min-w-0 flex-1">
