@@ -162,23 +162,29 @@ function extractWhatsAppContacts(text: string): ExtractedContact[] {
 
 function splitDelimitedLine(line: string): string[] {
   if (line.includes("\t")) return line.split("\t").map(cell => cell.trim())
+  if (line.includes("|")) return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(cell => cell.trim())
   return line.trim().split(/\s{2,}/).map(cell => cell.trim())
+}
+
+function isDelimitedLine(line: string) {
+  return line.includes("\t") || line.includes("|") || /\s{2,}/.test(line)
 }
 
 function extractTable(lines: string[]) {
   for (let headerIndex = 0; headerIndex < lines.length; headerIndex++) {
     const header = lines[headerIndex]
-    if (!header.includes("\t") && !/\s{2,}/.test(header)) continue
+    if (!isDelimitedLine(header)) continue
 
     const columns = splitDelimitedLine(header)
-    if (columns.length < 2 || !/(date|التاريخ|amount|المبلغ|transaction|البيان)/i.test(header)) continue
+    if (columns.length < 2) continue
 
     const rows: string[][] = []
     for (const line of lines.slice(headerIndex + 1)) {
       if (!line.trim()) continue
-      if (!line.includes("\t") && !/\s{2,}/.test(line)) break
+      if (!isDelimitedLine(line)) break
       const cells = splitDelimitedLine(line)
       if (cells.length < 2) break
+      if (cells.every(cell => /^:?-{3,}:?$/.test(cell))) continue
       rows.push(Array.from({ length: columns.length }, (_, index) => cells[index] ?? ""))
     }
     if (rows.length) return { columns, rows }

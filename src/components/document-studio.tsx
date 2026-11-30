@@ -6,11 +6,12 @@ import { BorderStyle, Document, HeadingLevel, Packer, Paragraph, ShadingType, Ta
 import PptxGenJS from "pptxgenjs"
 import { createWorker, PSM } from "tesseract.js"
 import {
-  AlertCircle, BookOpen, Check, CheckCircle2, ClipboardPaste, Download, FileImage, FileSpreadsheet,
+  AlertCircle, BarChart3, BookOpen, Check, CheckCircle2, ClipboardPaste, Download, FileImage, FileSpreadsheet,
   FileText, FileUp, ImagePlus, Languages, LoaderCircle, Presentation, ScanLine, ScanText,
   Sparkles, Upload, WandSparkles, X, CalendarClock,
 } from "lucide-react"
 import { extractDocument, type ExtractedDocument } from "../lib/document-extractor"
+import { analyzeTextLocally, listTermsLocally, summarizeTextLocally } from "../lib/document-tools"
 import { readUploadedDocument } from "../lib/document-reader"
 import { appendExtractedDataToWorkbook, CONTACT_WORKSHEET_NAME, FINANCIAL_WORKSHEET_NAME, styleWorksheetTable } from "../lib/workbook-append"
 import { REPORT_LOGO_PRINT_STYLES, reportLogoMarkup } from "../lib/report-branding"
@@ -18,7 +19,8 @@ import { useGlobalLoading } from "./global-loading"
 
 type InputMode = "text" | "image" | "document"
 type ExportFormat = "excel" | "word" | "pdf" | "powerpoint"
-type AiAction = "translate" | "summarize" | "glossary" | "format" | "ask"
+type AiAction = "format" | "ask"
+type LocalAction = "analyze" | "summarize" | "terms"
 
 const formatOptions: Array<{ id: ExportFormat; label: string; description: string; icon: typeof FileText }> = [
   { id: "excel", label: "Excel", description: "ملف جديد أو إلحاق بملفك الحالي", icon: FileSpreadsheet },
@@ -65,10 +67,31 @@ function formatOcrText(
   lines: Array<{
     text: string
     bbox: { y0: number; y1: number }
-    words: Array<{ text: string; bbox: { x0: number; x1: number } }>
+    words: Array<{ text: string; bbox: { x0: number; x1: number; y0: number; y1: number } }>
   }>,
   fallback: string,
 ) {
+  const formatRows = (tableRows: string[][]) => {
+    const columnCount = Math.max(0, ...tableRows.map(row => row.length))
+    const firstRow = tableRows[0] ?? []
+    const headerPattern = /^(?:#|رقم|اسم\s*(?:الصنف|المنتج)|الصنف|الوحدة(?:\/الوزن)?|الوزن|العدد|الكمية|item|name|unit|qty|quantity|date|amount)$/i
+    const hasHeader = firstRow.some(cell => headerPattern.test(cell.trim()))
+    const minimumMatches = Math.ceil(tableRows.length * 0.6)
+    const looksLikeInventory = columnCount === 4 &&
+      tableRows.filter(row => numericValue(row[0] ?? "") !== null).length >= minimumMatches &&
+      tableRows.filter(row => numericValue(row[columnCount - 1] ?? "") !== null).length >= minimumMatches &&
+      tableRows.filter(row => /(كيلو|كغ|جرام|غرام|لتر|علبة|باكيت|فتلة|جام)/i.test(row[2] ?? "")).length >= minimumMatches
+    const headers = hasHeader
+      ? []
+      : looksLikeInventory
+        ? ["#", "اسم الصنف", "الوحدة/الوزن", "العدد"]
+        : Array.from({ length: columnCount }, (_, index) => `عمود ${index + 1}`)
+    const formattedRows = hasHeader ? tableRows : [headers, ...tableRows]
+    return formattedRows.map(row => Array.from({ length: columnCount }, (_, index) => row[index] ?? ""))
+      .map(row => row.join("\t"))
+      .join("\n")
+  }
+
   const rows = lines.map(line => {
     const isRightToLeft = /[\u0600-\u06ff]/.test(line.text)
     const words = line.words.filter(word => word.text.trim()).sort((a, b) =>
@@ -94,21 +117,53 @@ function formatOcrText(
 
   const tableRows = rows.filter(row => row.length >= 3)
   const columnCount = Math.max(0, ...tableRows.map(row => row.length))
-  if (tableRows.length < 3 || columnCount < 3) return fallback
+  if (tableRows.length >= 3 && columnCount >= 3) return formatRows(tableRows)
 
-  const commonHeaders = columnCount === 4
-    ? ["التاريخ", "الوقت", "نوع الحركة", "المبلغ"]
-    : columnCount === 5
-      ? ["التاريخ", "الوقت", "نوع الحركة", "التفاصيل", "المبلغ"]
-      : ["التاريخ", "الوقت", "نوع الحركة", "اسم المحصل", "اسم العميل", "المبلغ"]
-  const headers = Array.from({ length: columnCount }, (_, index) => commonHeaders[index] ?? `حقل ${index + 1}`)
-  return [headers, ...tableRows.map(row => Array.from({ length: columnCount }, (_, index) => row[index] ?? ""))]
-    .map(row => row.join("\t"))
-    .join("\n")
+  const words = lines.flatMap(line => line.words)
+    .filter(word => word.text.trim() && Number.isFinite(word.bbox.y0) && Number.isFinite(word.bbox.y1))
+  if (words.length < 9) return fallback
+  const heights = words.map(word => Math.max(1, word.bbox.y1 - word.bbox.y0)).sort((a, b) => a - b)
+  const medianHeight = heights[Math.floor(heights.length / 2)]
+  const rowTolerance = Math.max(3, medianHeight * 0.65)
+  const rightToLeft = words.some(word => /[\u0600-\u06ff]/.test(word.text))
+  const visualRows: Array<{ centerY: number; words: typeof words }> = []
+  for (const word of [...words].sort((a, b) =>
+    (a.bbox.y0 + a.bbox.y1) - (b.bbox.y0 + b.bbox.y1))) {
+    const centerY = (word.bbox.y0 + word.bbox.y1) / 2
+    const row = visualRows.find(candidate => Math.abs(candidate.centerY - centerY) <= rowTolerance)
+    if (row) {
+      row.words.push(word)
+      row.centerY = row.words.reduce((sum, item) => sum + (item.bbox.y0 + item.bbox.y1) / 2, 0) / row.words.length
+    } else {
+      visualRows.push({ centerY, words: [word] })
+    }
+  }
+  const positionedRows = visualRows.map(row => {
+    const orderedWords = row.words.sort((a, b) => rightToLeft ? b.bbox.x0 - a.bbox.x0 : a.bbox.x0 - b.bbox.x0)
+    const cells: string[] = []
+    let cell = orderedWords[0].text
+    let previousBoundary = rightToLeft ? orderedWords[0].bbox.x0 : orderedWords[0].bbox.x1
+    for (const word of orderedWords.slice(1)) {
+      const gap = rightToLeft ? previousBoundary - word.bbox.x1 : word.bbox.x0 - previousBoundary
+      if (gap > Math.max(14, medianHeight * 1.25)) {
+        cells.push(cell.trim())
+        cell = word.text
+      } else {
+        cell += ` ${word.text}`
+      }
+      previousBoundary = rightToLeft ? word.bbox.x0 : word.bbox.x1
+    }
+    cells.push(cell.trim())
+    return cells
+  }).filter(row => row.length >= 3)
+  const positionedColumnCount = Math.max(0, ...positionedRows.map(row => row.length))
+  if (positionedRows.length < 3 || positionedColumnCount < 3) return fallback
+
+  return formatRows(positionedRows)
 }
 
-function formatAllowed(format: ExportFormat, result: ExtractedDocument, text: string) {
-  if (format === "excel") return result.rows.length > 0 || result.facts.length > 0 || result.contacts.length > 0
+function formatAllowed(format: ExportFormat, result: ExtractedDocument | null, text: string) {
+  if (format === "excel") return !!result && (result.rows.length > 0 || result.facts.length > 0 || result.contacts.length > 0)
   return text.trim().length > 0
 }
 
@@ -207,11 +262,11 @@ async function cleanPageImage(file: File): Promise<Blob> {
   if (pageSize < pixelCount * 0.08) {
     throw new Error("لم أتمكن من تمييز حدود الورقة بوضوح. صوّر الصفحة كاملة على خلفية داكنة ومتباينة.")
   }
-  const corners = pageCorners.map(({ x, y }) => ({ x: x / analysisScale, y: y / analysisScale }))
-  const [topLeft, topRight, bottomRight, bottomLeft] = corners.map(({ x, y }) => ({
+  const corners = pageCorners.map(({ x, y }) => ({
     x: x / analysisScale,
     y: y / analysisScale,
   }))
+  const [topLeft, topRight, bottomRight, bottomLeft] = corners
   const pageWidth = (Math.hypot(topRight.x - topLeft.x, topRight.y - topLeft.y)
     + Math.hypot(bottomRight.x - bottomLeft.x, bottomRight.y - bottomLeft.y)) / 2
   const pageHeight = (Math.hypot(bottomLeft.x - topLeft.x, bottomLeft.y - topLeft.y)
@@ -348,9 +403,11 @@ export function DocumentStudio() {
   const [result, setResult] = useState<ExtractedDocument | null>(null)
   const [recognizedText, setRecognizedText] = useState("")
   const [aiOutput, setAiOutput] = useState("")
+  const [outputOrigin, setOutputOrigin] = useState<"local" | "translation" | "ai" | "">("")
   const [aiQuestion, setAiQuestion] = useState("")
   const [translationDirection, setTranslationDirection] = useState("auto")
   const [allowAiUpload, setAllowAiUpload] = useState(false)
+  const [allowExternalTranslation, setAllowExternalTranslation] = useState(false)
   const [busy, setBusy] = useState(false)
   const [progress, setProgress] = useState(0)
   const [status, setStatus] = useState("")
@@ -373,9 +430,11 @@ export function DocumentStudio() {
     ? contactsAsText(currentResult, keepMessageTimestamps)
     : !keepMessageTimestamps ? removeMessageTimestamps(sourceText) : sourceText)
   const compatibleFormats = useMemo(
-    () => currentResult
-      ? formatOptions.filter(option => aiOutput.trim() ? option.id !== "excel" : formatAllowed(option.id, currentResult, sourceText))
-      : [],
+    () => aiOutput.trim()
+      ? formatOptions.filter(option => option.id !== "excel" && formatAllowed(option.id, currentResult, aiOutput))
+      : currentResult
+        ? formatOptions.filter(option => formatAllowed(option.id, currentResult, sourceText))
+        : [],
     [aiOutput, currentResult, sourceText],
   )
 
@@ -399,6 +458,7 @@ export function DocumentStudio() {
     }
     setError("")
     setNotice("")
+    setAllowExternalTranslation(false)
     imageUrlsRef.current.forEach(url => URL.revokeObjectURL(url))
     const nextUrls = selected.map(file => URL.createObjectURL(file))
     imageUrlsRef.current = nextUrls
@@ -423,6 +483,7 @@ export function DocumentStudio() {
       setError("حجم الملف أكبر من الحد المسموح (40 ميغابايت).")
       return
     }
+    setAllowExternalTranslation(false)
     setDocumentFile(file)
     setDocumentText("")
     setResult(null)
@@ -509,7 +570,7 @@ export function DocumentStudio() {
           if (typeof message.progress === "number") setProgress(Math.round(message.progress * 100))
         },
       })
-      await worker.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_BLOCK, preserve_interword_spaces: "1" })
+      await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO, preserve_interword_spaces: "1" })
       const parts: string[] = []
       const imageTexts = files.map(() => "")
       const failedFiles: string[] = []
@@ -525,7 +586,7 @@ export function DocumentStudio() {
             console.info(`لم تُكتشف حدود ورقة واضحة في "${files[index].name}"؛ ستتم قراءة الصورة كما هي.`, cause)
             unscannedFiles.push(files[index].name)
           }
-          const { data } = await worker.recognize(imageForOcr)
+          const { data } = await worker.recognize(imageForOcr, {}, { blocks: true })
           if (data.confidence < 55) uncertainFiles.push({ name: files[index].name, confidence: Math.round(data.confidence) })
           if (data.text.trim()) {
             const lines = data.blocks?.flatMap(block => block.paragraphs.flatMap(paragraph => paragraph.lines)) ?? []
@@ -577,6 +638,9 @@ export function DocumentStudio() {
     setBusy(true)
     setError("")
     setNotice("")
+    setAiOutput("")
+    setOutputOrigin("")
+    setSelectedFormat(null)
     setProgress(0)
     const nextImageTexts = [...recognizedImageTexts]
     while (nextImageTexts.length < files.length) nextImageTexts.push("")
@@ -642,6 +706,94 @@ export function DocumentStudio() {
     }
   }
 
+  const runLocalAction = (action: LocalAction) => {
+    const source = sourceText.trim()
+    if (!source) {
+      setError("أدخل نصاً أو اقرأ ملفاً أولاً.")
+      return
+    }
+    if (source.length > 500000) {
+      setError("النص طويل جداً للأدوات المحلية. قسّمه إلى أجزاء لا تتجاوز 500,000 حرف.")
+      return
+    }
+
+    setError("")
+    setNotice("")
+    const extracted = extractDocument(source)
+    const output = action === "summarize"
+      ? summarizeTextLocally(source)
+      : action === "terms"
+        ? listTermsLocally(source)
+        : analyzeTextLocally(source, {
+          rows: extracted.rows.length,
+          facts: extracted.facts.length,
+          contacts: extracted.contacts.length,
+        })
+    setAiOutput(output)
+    setOutputOrigin("local")
+    setSelectedFormat(null)
+    setNotice("اكتملت العملية محلياً داخل المتصفح دون إرسال النص.")
+  }
+
+  const runTranslation = async () => {
+    const source = sourceText.trim()
+    if (!source) {
+      setError("أدخل نصاً أو اقرأ ملفاً أولاً.")
+      return
+    }
+    if (!allowExternalTranslation) {
+      setError("وافق على إرسال النص إلى خدمة الترجمة الخارجية قبل المتابعة.")
+      return
+    }
+    if ([...source].length > 5000) {
+      setError("خدمة الترجمة تدعم حتى 5,000 حرف لكل طلب، ويُطبق عليها حد يومي من مزود الخدمة.")
+      return
+    }
+
+    const direction = translationDirection === "auto"
+      ? /[\u0600-\u06ff]/.test(source) ? "ar-en" : "en-ar"
+      : translationDirection
+    setBusy(true)
+    setError("")
+    setNotice("")
+    setProgress(0)
+    setStatus("ترجمة النص عبر خدمة ترجمة خارجية...")
+    try {
+      let response: Response
+      try {
+        response = await fetch("/api/documents/translate", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ text: source, direction, consent: true }),
+          signal: AbortSignal.timeout(180000),
+        })
+      } catch (cause) {
+        throw new Error("تعذر الاتصال بخدمة الترجمة. تحقق من تشغيل خادم التطبيق واتصاله بالإنترنت.", { cause })
+      }
+
+      const responseText = await response.text()
+      let payload: { translatedText?: string; error?: string }
+      try {
+        payload = JSON.parse(responseText) as { translatedText?: string; error?: string }
+      } catch {
+        throw new Error(response.ok ? "أعاد خادم الترجمة استجابة غير مفهومة." : "تعذر الاتصال بخادم الترجمة.")
+      }
+      if (!response.ok) throw new Error(payload.error || `تعذرت الترجمة (HTTP ${response.status}).`)
+      if (!payload.translatedText?.trim()) throw new Error("أعادت خدمة الترجمة نتيجة فارغة.")
+
+      setAiOutput(payload.translatedText.trim())
+      setOutputOrigin("translation")
+      setSelectedFormat(null)
+      setNotice("اكتملت الترجمة عبر خدمة خارجية. راجع النص قبل تنزيله؛ هذه الخدمة منفصلة عن مساعد AI.")
+    } catch (cause) {
+      console.error("تعذرت ترجمة النص:", cause)
+      setError(cause instanceof Error ? cause.message : "تعذرت ترجمة النص.")
+    } finally {
+      setBusy(false)
+      setStatus("")
+    }
+  }
+
   const runAiAction = async (action: AiAction) => {
     const source = sourceText.trim()
     if (!source) {
@@ -663,6 +815,9 @@ export function DocumentStudio() {
     setBusy(true)
     setError("")
     setNotice("")
+    setAiOutput("")
+    setOutputOrigin("")
+    setSelectedFormat(null)
     setStatus("يرسل النص إلى مزود AI لمعالجته...")
     try {
       let response: Response
@@ -673,7 +828,6 @@ export function DocumentStudio() {
           body: JSON.stringify({
             action,
             text: source,
-            language: translationDirection,
             question: aiQuestion.trim(),
           }),
         })
@@ -690,19 +844,8 @@ export function DocumentStudio() {
       }
       if (!response.ok) throw new Error(payload.error || `تعذر تنفيذ الطلب (HTTP ${response.status}).`)
       if (!payload.result?.trim()) throw new Error("أعاد مزود AI نتيجة فارغة.")
-      if (action === "translate") {
-        const json = payload.result.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "")
-        const parsed = JSON.parse(json) as { segments?: Array<{ source?: string; translation?: string }> }
-        if (!Array.isArray(parsed.segments) || !parsed.segments.length || parsed.segments.some(segment =>
-          !segment || typeof segment.source !== "string" || !segment.source.trim() ||
-          typeof segment.translation !== "string" || !segment.translation.trim()
-        )) {
-          throw new Error("تعذر تنسيق الترجمة في أزواج أصل/ترجمة. أعد المحاولة.")
-        }
-        setAiOutput(parsed.segments.map(segment => `${segment.source}\n${segment.translation}`).join("\n\n"))
-      } else {
-        setAiOutput(payload.result.trim())
-      }
+      setAiOutput(payload.result.trim())
+      setOutputOrigin("ai")
       setSelectedFormat(null)
       setNotice("اكتملت المعالجة. راجع النتيجة ثم اختر Word أو PDF أو PowerPoint للتنزيل.")
     } catch (cause) {
@@ -741,7 +884,7 @@ export function DocumentStudio() {
     if (result.rows.length) {
       const worksheet = XLSX.utils.aoa_to_sheet([result.columns, ...result.rows])
       result.columns.forEach((column, columnIndex) => {
-        if (!/(amount|المبلغ|قيمة|الرصيد|السعر|total|balance)/i.test(column)) return
+        if (!/(amount|المبلغ|قيمة|الرصيد|السعر|total|balance|العدد|الكمية|qty|quantity|count)/i.test(column)) return
         result.rows.forEach((row, rowIndex) => {
           const value = numericValue(row[columnIndex] ?? "")
           if (value === null) return
@@ -969,19 +1112,24 @@ export function DocumentStudio() {
   }
 
   const exportSelected = async () => {
-    if (!selectedFormat || !result || (aiOutput.trim() ? selectedFormat === "excel" : !formatAllowed(selectedFormat, result, sourceText))) return
+    if (!selectedFormat || (!result && !aiOutput.trim()) ||
+      (aiOutput.trim() ? selectedFormat === "excel" : !formatAllowed(selectedFormat, result, sourceText))) return
     setError("")
     setNotice("")
     const name = safeFileName(exportText.split("\n")[0] || "مستند-مستخرج")
     try {
-      if (selectedFormat === "excel" && templateFile) {
-        const workbook = XLSX.read(await templateFile.arrayBuffer(), { type: "array", cellStyles: true })
-        const appended = appendExtractedDataToWorkbook(workbook, templateSheetName, result, keepMessageTimestamps)
-        const fileName = safeFileName(templateFile.name.replace(/\.[^.]+$/, ""))
-        XLSX.writeFile(workbook, `${fileName}-محدّث.xlsx`)
-        setNotice(`تمت إضافة ${appended.rowCount} صف إلى ورقة «${appended.sheetName}» دون حذف البيانات السابقة. تم تنزيل نسخة محدّثة وترك الملف الأصلي كما هو.`)
-      } else if (selectedFormat === "excel") XLSX.writeFile(makeWorkbook(), `${name}.xlsx`)
-      else if (selectedFormat === "word") await exportWord(name)
+      if (selectedFormat === "excel") {
+        if (!result) throw new Error("لا توجد بيانات مستخرجة لإنشاء ملف Excel.")
+        if (templateFile) {
+          const workbook = XLSX.read(await templateFile.arrayBuffer(), { type: "array", cellStyles: true })
+          const appended = appendExtractedDataToWorkbook(workbook, templateSheetName, result, keepMessageTimestamps)
+          const fileName = safeFileName(templateFile.name.replace(/\.[^.]+$/, ""))
+          XLSX.writeFile(workbook, `${fileName}-محدّث.xlsx`)
+          setNotice(`تمت إضافة ${appended.rowCount} صف إلى ورقة «${appended.sheetName}» دون حذف البيانات السابقة. تم تنزيل نسخة محدّثة وترك الملف الأصلي كما هو.`)
+        } else {
+          XLSX.writeFile(makeWorkbook(), `${name}.xlsx`)
+        }
+      } else if (selectedFormat === "word") await exportWord(name)
       else if (selectedFormat === "powerpoint") await exportPowerPoint(name)
       else exportPdf()
     } catch (cause) {
@@ -1027,7 +1175,7 @@ export function DocumentStudio() {
               <Sparkles className="h-3.5 w-3.5" /> تحويل ذكي للمستندات
             </div>
             <h1 className="text-2xl font-bold tracking-tight text-foreground sm:text-3xl">حوّل النصوص والصور إلى ملفات جاهزة</h1>
-            <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">اقرأ مستندات PDF وWord وPowerPoint وExcel والصور أو ألصق النص، ثم ترجمه أو لخّصه أو نسّقه ونزّله كملف مرتب.</p>
+            <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">اقرأ الملفات محلياً أو ألصق النص، ثم حلّله أو لخّصه أو استخرج مصطلحاته دون AI. الترجمة الخارجية متاحة بموافقتك.</p>
           </div>
           <div className="hidden items-center gap-2 rounded-xl border border-border bg-card px-4 py-3 text-xs text-muted-foreground md:flex">
             <ScanText className="h-4 w-4 text-primary" /> قراءة الملفات محلياً · AI بموافقتك فقط
@@ -1042,13 +1190,13 @@ export function DocumentStudio() {
                 <p className="mt-1 text-xs text-muted-foreground">يدعم الجداول والنصوص العربية والإنجليزية</p>
               </div>
               <div className="inline-flex flex-wrap rounded-lg bg-muted p-1">
-                <button type="button" onClick={() => { setMode("text"); setResult(null); setAiOutput(""); setSelectedFormat(null); setError("") }} className={`rounded-md px-3 py-2 text-sm font-semibold transition ${mode === "text" ? "bg-card text-foreground shadow-sm" : "text-muted-foreground"}`}>
+                <button type="button" onClick={() => { setMode("text"); setResult(null); setAiOutput(""); setAllowExternalTranslation(false); setSelectedFormat(null); setError("") }} className={`rounded-md px-3 py-2 text-sm font-semibold transition ${mode === "text" ? "bg-card text-foreground shadow-sm" : "text-muted-foreground"}`}>
                   <span className="inline-flex items-center gap-2"><ClipboardPaste className="h-4 w-4" /> نص</span>
                 </button>
-                <button type="button" onClick={() => { setMode("image"); setResult(null); setAiOutput(""); setSelectedFormat(null); setError("") }} className={`rounded-md px-3 py-2 text-sm font-semibold transition ${mode === "image" ? "bg-card text-foreground shadow-sm" : "text-muted-foreground"}`}>
+                <button type="button" onClick={() => { setMode("image"); setResult(null); setAiOutput(""); setAllowExternalTranslation(false); setSelectedFormat(null); setError("") }} className={`rounded-md px-3 py-2 text-sm font-semibold transition ${mode === "image" ? "bg-card text-foreground shadow-sm" : "text-muted-foreground"}`}>
                   <span className="inline-flex items-center gap-2"><FileImage className="h-4 w-4" /> صورة</span>
                 </button>
-                <button type="button" onClick={() => { setMode("document"); setResult(null); setAiOutput(""); setSelectedFormat(null); setError("") }} className={`rounded-md px-3 py-2 text-sm font-semibold transition ${mode === "document" ? "bg-card text-foreground shadow-sm" : "text-muted-foreground"}`}>
+                <button type="button" onClick={() => { setMode("document"); setResult(null); setAiOutput(""); setAllowExternalTranslation(false); setSelectedFormat(null); setError("") }} className={`rounded-md px-3 py-2 text-sm font-semibold transition ${mode === "document" ? "bg-card text-foreground shadow-sm" : "text-muted-foreground"}`}>
                   <span className="inline-flex items-center gap-2"><FileUp className="h-4 w-4" /> PDF / PowerPoint</span>
                 </button>
               </div>
@@ -1057,7 +1205,7 @@ export function DocumentStudio() {
             {mode === "text" ? (
               <textarea
                 value={text}
-                onChange={event => { setText(event.target.value); setResult(null); setAiOutput(""); setSelectedFormat(null); setError("") }}
+                onChange={event => { setText(event.target.value); setResult(null); setAiOutput(""); setAllowExternalTranslation(false); setSelectedFormat(null); setError("") }}
                 placeholder={"ألصق النص أو الجدول هنا...\n\nمثال:\nالتاريخ\tنوع الحركة\tالمبلغ\n05/10/2026\tتحويل إلى البنك\t₪ 20,684.00"}
                 className="min-h-64 w-full resize-y rounded-xl border border-input bg-background px-4 py-3 text-sm leading-7 outline-none transition placeholder:text-muted-foreground/70 focus:border-primary focus:ring-2 focus:ring-primary/15"
                 dir="auto"
@@ -1091,6 +1239,7 @@ export function DocumentStudio() {
                           setFiles(previous => previous.filter((_, fileIndex) => fileIndex !== index))
                           setImageUrls(previous => previous.filter((_, fileIndex) => fileIndex !== index))
                           setVisionConsents(previous => new Set([...previous].filter(consentedIndex => consentedIndex !== index).map(consentedIndex => consentedIndex > index ? consentedIndex - 1 : consentedIndex)))
+                          setAllowExternalTranslation(false)
                           setRecognizedImageTexts(previous => previous.filter((_, fileIndex) => fileIndex !== index))
                           setResult(null)
                           setAiOutput("")
@@ -1141,13 +1290,14 @@ export function DocumentStudio() {
                     <textarea value={documentText} onChange={event => {
                       const value = event.target.value
                       setDocumentText(value)
+                      setAllowExternalTranslation(false)
                       setResult(extractDocument(value))
                       setAiOutput("")
                       setSelectedFormat(null)
                     }} className="max-h-56 min-h-32 w-full resize-y overflow-auto rounded-lg border border-border bg-background p-3 text-xs leading-6 text-foreground" dir="auto" />
                   </label>
                 )}
-                <p className="mt-3 text-xs leading-5 text-muted-foreground">تُقرأ الملفات محلياً داخل المتصفح. الملف نفسه لا يُرسل لمزود AI؛ عند طلب الترجمة أو التلخيص يُرسل النص المستخرج فقط.</p>
+                <p className="mt-3 text-xs leading-5 text-muted-foreground">تُقرأ الملفات محلياً داخل المتصفح. التحليل والتلخيص واستخراج المصطلحات محلي؛ لا يُرسل النص للترجمة إلا بعد موافقتك، ومساعد AI منفصل تماماً.</p>
               </div>
             )}
 
@@ -1209,11 +1359,9 @@ export function DocumentStudio() {
             <div className="mt-4 space-y-2">
               {formatOptions.map(option => {
                 const Icon = option.icon
-                const allowed = currentResult
-                  ? aiOutput.trim()
-                    ? option.id !== "excel"
-                    : formatAllowed(option.id, currentResult, sourceText)
-                  : false
+                const allowed = aiOutput.trim()
+                  ? option.id !== "excel" && formatAllowed(option.id, currentResult, aiOutput)
+                  : formatAllowed(option.id, currentResult, sourceText)
                 const selected = selectedFormat === option.id
                 return (
                   <button key={option.id} type="button" disabled={!allowed} onClick={() => setSelectedFormat(option.id)} className={`flex w-full items-center gap-3 rounded-xl border p-3 text-right transition ${selected ? "border-primary bg-primary/5 ring-1 ring-primary/20" : allowed ? "border-border hover:border-primary/40 hover:bg-muted/50" : "cursor-not-allowed border-border/70 opacity-50"}`}>
@@ -1225,9 +1373,13 @@ export function DocumentStudio() {
               })}
             </div>
             {currentResult && !compatibleFormats.some(option => option.id === "excel") && (
-              <div className="mt-3 rounded-lg bg-amber-500/10 p-3 text-xs leading-5 text-amber-900 dark:text-amber-200">تعذر تجهيز Excel: لم أجد جدولاً أو أرقاماً مالية واضحة لاستخراجها. يمكنك تنزيل النص كتقرير Word أو PDF أو PowerPoint.</div>
+              <div className="mt-3 rounded-lg bg-amber-500/10 p-3 text-xs leading-5 text-amber-900 dark:text-amber-200">
+                {mode === "image" && files.length
+                  ? "قراءة النص من الصورة غير دقيقة ولم أتعرف على خلايا الجدول. وافق على إرسال الصورة لمزود AI البصري ثم اضغط «تحسين النص بالصورة عبر AI»، وراجع النص قبل التصدير."
+                  : "تعذر تجهيز Excel: لم أجد جدولاً أو أرقاماً مالية واضحة لاستخراجها. يمكنك تنزيل النص كتقرير Word أو PDF أو PowerPoint."}
+              </div>
             )}
-            <button type="button" disabled={!selectedFormat || !currentResult} onClick={() => void exportSelected()} className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-foreground px-4 py-3 text-sm font-semibold text-background transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40">
+            <button type="button" disabled={!selectedFormat || (!currentResult && !aiOutput.trim())} onClick={() => void exportSelected()} className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-foreground px-4 py-3 text-sm font-semibold text-background transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40">
               <Download className="h-4 w-4" /> تنزيل الملف
             </button>
             {notice && <p role="status" className="mt-3 rounded-lg border border-emerald-500/25 bg-emerald-500/10 p-3 text-xs leading-5 text-emerald-800 dark:text-emerald-200">{notice}</p>}
@@ -1235,40 +1387,77 @@ export function DocumentStudio() {
           </div>
         </section>
 
-        <section className="space-y-4 rounded-2xl border border-primary/20 bg-card p-5 shadow-sm sm:p-6">
+        <section className="space-y-4 rounded-2xl border border-emerald-500/20 bg-card p-5 shadow-sm sm:p-6">
           <div className="flex items-center gap-2">
-            <WandSparkles className="h-5 w-5 text-primary" />
+            <BarChart3 className="h-5 w-5 text-emerald-700" />
             <div>
-              <h2 className="font-bold text-foreground">مساعد AI للمستند</h2>
-              <p className="mt-1 text-xs leading-5 text-muted-foreground">ترجمة فقرة بفقرة، تلخيص، استخراج مصطلحات، تنسيق، أو سؤال عن المحتوى.</p>
+              <h2 className="font-bold text-foreground">ترجمة وأدوات محلية بدون AI</h2>
+              <p className="mt-1 text-xs leading-5 text-muted-foreground">التحليل والتلخيص واستخراج المصطلحات تعمل في المتصفح. الترجمة تستخدم خدمة خارجية بعد موافقتك.</p>
             </div>
           </div>
-          <label className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 p-3 text-xs leading-5 text-foreground">
-            <input type="checkbox" checked={allowAiUpload} onChange={event => setAllowAiUpload(event.target.checked)} className="mt-1 h-4 w-4 shrink-0 accent-primary" />
-            <span>أوافق على إرسال <strong>النص المستخرج فقط</strong> إلى مزود AI المهيأ على الخادم لمعالجته. لن يُرسل ملف PDF أو الصورة نفسها. لا تتابع إذا كان النص يحتوي معلومات لا تريد مشاركتها.</span>
-          </label>
           <div className="flex flex-wrap items-center gap-2">
             <label className="flex items-center gap-2 text-xs text-muted-foreground">
-              اتجاه الترجمة
-              <select value={translationDirection} onChange={event => setTranslationDirection(event.target.value)} className="rounded-md border border-input bg-background px-2 py-2 text-foreground">
+              لغة واتجاه الترجمة
+              <select value={translationDirection} onChange={event => {
+                setTranslationDirection(event.target.value)
+                setAiOutput("")
+                setOutputOrigin("")
+                setSelectedFormat(null)
+              }} className="rounded-md border border-input bg-background px-2 py-2 text-foreground">
                 <option value="auto">اكتشاف تلقائي</option>
                 <option value="ar-en">العربية إلى الإنجليزية</option>
                 <option value="en-ar">الإنجليزية إلى العربية</option>
               </select>
             </label>
-            <button type="button" disabled={busy || !sourceText.trim() || !allowAiUpload} onClick={() => void runAiAction("translate")} className="inline-flex items-center gap-2 rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50"><Languages className="h-4 w-4" /> ترجمة مع الأصل تحته</button>
-            <button type="button" disabled={busy || !sourceText.trim() || !allowAiUpload} onClick={() => void runAiAction("summarize")} className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs font-semibold text-foreground disabled:cursor-not-allowed disabled:opacity-50"><BookOpen className="h-4 w-4" /> تلخيص</button>
-            <button type="button" disabled={busy || !sourceText.trim() || !allowAiUpload} onClick={() => void runAiAction("glossary")} className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs font-semibold text-foreground disabled:cursor-not-allowed disabled:opacity-50"><FileText className="h-4 w-4" /> مصطلحات وترجمتها</button>
-            <button type="button" disabled={busy || !sourceText.trim() || !allowAiUpload} onClick={() => void runAiAction("format")} className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs font-semibold text-foreground disabled:cursor-not-allowed disabled:opacity-50"><WandSparkles className="h-4 w-4" /> تنسيق النص</button>
+          </div>
+          {sourceText.trim() ? (
+            <>
+              <label className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 p-3 text-xs leading-5 text-foreground">
+                <input type="checkbox" checked={allowExternalTranslation} onChange={event => setAllowExternalTranslation(event.target.checked)} className="mt-1 h-4 w-4 shrink-0 accent-primary" />
+                <span>أوافق على إرسال النص إلى <strong>MyMemory</strong> عبر خادم التطبيق لترجمته. هذه خدمة خارجية منفصلة عن مساعد AI، وقد ينطبق حد يومي مجاني (5,000 حرف). لا ترسل معلومات حساسة.</span>
+              </label>
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="button" disabled={busy || !allowExternalTranslation} onClick={() => void runTranslation()} className="inline-flex items-center gap-2 rounded-lg bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50"><Languages className="h-4 w-4" /> ترجم النص</button>
+                <button type="button" disabled={busy} onClick={() => runLocalAction("analyze")} className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs font-semibold text-foreground disabled:cursor-not-allowed disabled:opacity-50"><BarChart3 className="h-4 w-4" /> تحليل محلي</button>
+                <button type="button" disabled={busy} onClick={() => runLocalAction("summarize")} className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs font-semibold text-foreground disabled:cursor-not-allowed disabled:opacity-50"><BookOpen className="h-4 w-4" /> تلخيص محلي</button>
+                <button type="button" disabled={busy} onClick={() => runLocalAction("terms")} className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs font-semibold text-foreground disabled:cursor-not-allowed disabled:opacity-50"><FileText className="h-4 w-4" /> استخراج المصطلحات</button>
+              </div>
+            </>
+          ) : (
+            <p className="rounded-lg bg-muted/50 p-3 text-xs leading-5 text-muted-foreground">اكتب نصاً أو ارفع ملفاً واضغط «حلّل المحتوى» لتظهر أدوات الترجمة والتحليل هنا.</p>
+          )}
+          {busy && status.includes("خدمة ترجمة خارجية") && <p role="status" className="text-xs text-primary">{status}</p>}
+          {aiOutput && outputOrigin !== "ai" && (
+            <div className="rounded-xl border border-border bg-white p-4 text-slate-900 shadow-inner">
+              <div className="mb-2 text-xs font-semibold text-slate-500">{outputOrigin === "translation" ? "الترجمة · يمكنك تعديلها قبل التنزيل" : "النتيجة المحلية · يمكنك تعديلها قبل التنزيل"}</div>
+              <textarea value={aiOutput} onChange={event => setAiOutput(event.target.value)} className="min-h-48 w-full resize-y bg-transparent text-sm leading-7 outline-none" dir="auto" aria-label="نتيجة الأداة المحلية أو الترجمة" />
+            </div>
+          )}
+        </section>
+
+        <section className="space-y-4 rounded-2xl border border-primary/20 bg-card p-5 shadow-sm sm:p-6">
+          <div className="flex items-center gap-2">
+            <WandSparkles className="h-5 w-5 text-primary" />
+            <div>
+              <h2 className="font-bold text-foreground">مساعد AI (اختياري)</h2>
+              <p className="mt-1 text-xs leading-5 text-muted-foreground">تنسيق النص أو طرح سؤال عن المحتوى. لا تستخدم هذه الأدوات للترجمة أو التلخيص المحلي.</p>
+            </div>
+          </div>
+          <label className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 p-3 text-xs leading-5 text-foreground">
+            <input type="checkbox" checked={allowAiUpload} onChange={event => setAllowAiUpload(event.target.checked)} className="mt-1 h-4 w-4 shrink-0 accent-primary" />
+            <span>أوافق على إرسال <strong>النص المستخرج فقط</strong> إلى مزود AI المهيأ على الخادم. لن يُرسل ملف PDF أو الصورة نفسها. لا تتابع إذا كان النص يحتوي معلومات لا تريد مشاركتها.</span>
+          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" disabled={busy || !sourceText.trim() || !allowAiUpload} onClick={() => void runAiAction("format")} className="inline-flex items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs font-semibold text-foreground disabled:cursor-not-allowed disabled:opacity-50"><WandSparkles className="h-4 w-4" /> تنسيق النص عبر AI</button>
           </div>
           <div className="flex flex-col gap-2 sm:flex-row">
             <input value={aiQuestion} onChange={event => setAiQuestion(event.target.value)} maxLength={1000} placeholder="اسأل عن محتوى الملف أو اطلب إجراءً محدداً..." className="min-w-0 flex-1 rounded-lg border border-input bg-background px-3 py-2 text-sm outline-none focus:border-primary" dir="auto" />
             <button type="button" disabled={busy || !sourceText.trim() || !allowAiUpload || !aiQuestion.trim()} onClick={() => void runAiAction("ask")} className="inline-flex items-center justify-center gap-2 rounded-lg border border-border bg-background px-4 py-2 text-xs font-semibold text-foreground disabled:cursor-not-allowed disabled:opacity-50"><Sparkles className="h-4 w-4" /> اسأل المساعد</button>
           </div>
           {busy && status.includes("مزود AI") && <p role="status" className="text-xs text-primary">{status}</p>}
-          {aiOutput && (
+          {aiOutput && outputOrigin === "ai" && (
             <div className="rounded-xl border border-border bg-white p-4 text-slate-900 shadow-inner">
-              <div className="mb-2 text-xs font-semibold text-slate-500">معاينة النتيجة · يمكنك تعديل النص قبل التصدير</div>
+              <div className="mb-2 text-xs font-semibold text-slate-500">نتيجة مساعد AI · يمكنك تعديل النص قبل التنزيل</div>
               <textarea value={aiOutput} onChange={event => setAiOutput(event.target.value)} className="min-h-48 w-full resize-y bg-transparent text-sm leading-7 outline-none" dir="auto" aria-label="نتيجة معالجة AI" />
             </div>
           )}
@@ -1326,6 +1515,7 @@ export function DocumentStudio() {
                   <textarea value={recognizedText} onChange={event => {
                     const value = event.target.value
                     setRecognizedText(value)
+                    setAllowExternalTranslation(false)
                     setResult(extractDocument(value))
                     setAiOutput("")
                     setSelectedFormat(null)

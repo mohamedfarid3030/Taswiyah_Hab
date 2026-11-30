@@ -1,9 +1,9 @@
 "use client"
 
-import { User, Settings, Scale, LogOut, ChevronLeft, ChevronDown, Sparkles, Link2, BarChart3, FileSpreadsheet, Split, CalendarRange, ListChecks, Home, BookOpen, ScanText, FolderOpen, UserCog, WalletCards, StickyNote, Upload, ChartNoAxesCombined, Fuel, Banknote, ArrowLeftRight, ReceiptText, CalendarCheck, Users, Truck, BookOpenCheck, Archive, BriefcaseBusiness, ClipboardList, Landmark, Wrench } from "lucide-react"
+import { User, Settings, Scale, LogOut, ChevronLeft, ChevronDown, Sparkles, Link2, BarChart3, FileSpreadsheet, Split, CalendarRange, ListChecks, Home, BookOpen, ScanText, FolderOpen, UserCog, WalletCards, StickyNote, Upload, ChartNoAxesCombined, Fuel, Banknote, ArrowLeftRight, ReceiptText, CalendarCheck, Users, Truck, BookOpenCheck, Archive, BriefcaseBusiness, ClipboardList, Landmark, Wrench, CreditCard, Package } from "lucide-react"
 import { useEffect, useState } from "react"
 
-export type ViewId = "home" | "fuel" | "payroll" | "attendance" | "transfers" | "cashbox" | "salesInvoice" | "productTemplate" | "customers" | "suppliers" | "accounts" | "customerBalances" | "customerNotes" | "documentStudio" | "recon" | "assistant" | "manual" | "report" | "weeklyReport" | "splitTool" | "batchCutoff" | "clearing" | "processor" | "guide" | "files" | "ingestion" | "adminUsers" | "profile" | "settings"
+export type ViewId = "home" | "fuel" | "payroll" | "attendance" | "transfers" | "cashbox" | "salesInvoice" | "visaReconciliation" | "productTemplate" | "baytWholesale" | "productComparison" | "customers" | "suppliers" | "accounts" | "customerBalances" | "customerNotes" | "documentStudio" | "recon" | "assistant" | "manual" | "report" | "weeklyReport" | "splitTool" | "batchCutoff" | "clearing" | "processor" | "guide" | "files" | "ingestion" | "adminUsers" | "profile" | "settings"
 
 export function AppSidebar({
   active,
@@ -48,7 +48,11 @@ export function AppSidebar({
     { id: "sales", title: "الحوالات والفواتير", icon: ReceiptText, items: [
       { id: "transfers", label: "منصة الحوالات", icon: ArrowLeftRight },
       { id: "salesInvoice", label: "منصة الفواتير", icon: ReceiptText },
+    ] },
+    { id: "products", title: "المنتجات", icon: Package, items: [
       { id: "productTemplate", label: "تجهيز ملف المنتجات", icon: FileSpreadsheet },
+      { id: "baytWholesale", label: "منصة بيت الجملة", icon: FileSpreadsheet },
+      { id: "productComparison", label: "مقارنة المنتجات", icon: ArrowLeftRight },
     ] },
     { id: "reconciliation", title: "أدوات تسوية هب", icon: Scale, items: [
       { id: "recon", label: "مراحل التسوية", icon: Scale },
@@ -57,6 +61,7 @@ export function AppSidebar({
       { id: "report", label: "تقرير الفروقات", icon: BarChart3 },
       { id: "manual", label: "المطابقة اليدوية", icon: Link2 },
       { id: "assistant", label: "مساعد المطابقة", icon: Sparkles },
+      { id: "visaReconciliation", label: "مطابقة الفيزا", icon: CreditCard },
       { id: "splitTool", label: "تسوية حوالات وفواتير متعددة", icon: Split },
     ] },
     { id: "other", title: "أدوات مساندة", icon: Wrench, items: [

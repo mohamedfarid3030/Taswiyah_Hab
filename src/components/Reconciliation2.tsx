@@ -8,6 +8,7 @@ import { fetchStoredFile } from "../lib/central-storage";
 import { cleanStatementText, removeStatementBalances, type StatementCell } from "../lib/account-statement-processor";
 import { useGlobalLoading } from "./global-loading";
 import type { ViewId } from "./app-sidebar";
+import type { DashboardDesign } from "../lib/dashboard-design";
 import {
   Upload, FileSpreadsheet, Download, ChevronDown, X,
   Check, ChevronLeft, CreditCard,
@@ -2362,7 +2363,7 @@ function StageCPlatform({ invoices, pendingBankInputs, onBack, onTransferToD, on
 }
 
 // ─── Main Component ───────────────────────────────────────────────────────────
-export default function Reconciliation2({ onBack, onStageAToMain, onStageBToMain, onSafeActivities, onOpenInvoiceReference, onClearAllSession, onNavigateToAppSection, visaInvoices = [], initialStageDBankInputs = [], initialStage = "hub", projectSourceFiles = [] }: { onBack: () => void; onStageAToMain?: (results: StageAResult[], summary?: StageASummary) => void; onStageBToMain?: () => void; onSafeActivities?: (activities: string[]) => void; onOpenInvoiceReference?: (invoice: StageAResult) => boolean; onClearAllSession?: () => void; onNavigateToAppSection?: (section: ViewId) => void; visaInvoices?: StageAResult[]; initialStageDBankInputs?: StageDBankInput[]; initialStage?: "hub" | "stageA" | "stageB" | "stageC" | "stageD" | "stageF"; projectSourceFiles?: SavedProjectSourceFile[] }) {
+export default function Reconciliation2({ onBack, onStageAToMain, onStageBToMain, onSafeActivities, onOpenInvoiceReference, onClearAllSession, onNavigateToAppSection, visaInvoices = [], initialStageDBankInputs = [], initialStage = "hub", projectSourceFiles = [], homeDesign = "classic" }: { onBack: () => void; onStageAToMain?: (results: StageAResult[], summary?: StageASummary) => void; onStageBToMain?: () => void; onSafeActivities?: (activities: string[]) => void; onOpenInvoiceReference?: (invoice: StageAResult) => boolean; onClearAllSession?: () => void; onNavigateToAppSection?: (section: ViewId) => void; visaInvoices?: StageAResult[]; initialStageDBankInputs?: StageDBankInput[]; initialStage?: "hub" | "stageA" | "stageB" | "stageC" | "stageD" | "stageF"; projectSourceFiles?: SavedProjectSourceFile[]; homeDesign?: DashboardDesign }) {
   const [stagePage, setStagePage] = useState<"hub" | "stageA" | "stageB" | "stageC" | "stageD" | "stageF" | "customers" | "accounts" | "archive" | "fuel" | "transfers" | "reconciliation" | "other">(initialStage);
   const [stageDMatches, setStageDMatches] = useState<StageCMatch[]>([]);
   const [stageDPending, setStageDPending] = useState<StageDBankInput[]>(initialStageDBankInputs);
@@ -3167,18 +3168,21 @@ export default function Reconciliation2({ onBack, onStageAToMain, onStageBToMain
     </div>;
   }
 
+  const modernHome = homeDesign === "modern"
+  const shapeHome = homeDesign === "shapes"
+
   return (
-    <div dir="rtl" className="min-h-screen bg-slate-50 text-slate-900 p-6">
+    <div dir="rtl" className={`min-h-screen p-6 ${shapeHome ? "bg-gradient-to-br from-amber-50 via-cyan-50 to-violet-50 text-slate-900" : modernHome ? "bg-gradient-to-br from-slate-950 via-slate-900 to-indigo-950 text-white" : "bg-slate-50 text-slate-900"}`}>
       <div className="max-w-6xl mx-auto space-y-6">
 
         {/* Header */}
-        <div className="relative overflow-hidden rounded-2xl border border-slate-200 bg-white px-5 py-6 text-center shadow-sm">
-          <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center overflow-hidden rounded-2xl bg-white ring-4 ring-amber-100 shadow-lg">
+        <div className={`relative overflow-hidden px-5 py-6 text-center shadow-sm ${shapeHome ? "rounded-[3rem_1rem_3rem_1rem] border border-cyan-100 bg-white/80 shadow-cyan-950/10" : modernHome ? "rounded-3xl border border-white/10 bg-gradient-to-l from-slate-900 via-slate-900 to-indigo-950 shadow-2xl" : "rounded-2xl border border-slate-200 bg-white"}`}>
+          <div className={`mx-auto mb-4 flex h-16 w-16 items-center justify-center overflow-hidden rounded-2xl bg-white shadow-lg ${shapeHome ? "ring-4 ring-cyan-100" : modernHome ? "ring-4 ring-indigo-400/30" : "ring-4 ring-amber-100"}`}>
             <img src="/taswiyah-logo.png" alt="Taswiyah Hub" className="h-full w-full object-contain p-1" />
           </div>
            <div className="mb-1 text-xs font-bold tracking-[.18em] text-amber-600">TASWIYAH HUB</div>
-           <h1 className="text-3xl font-black tracking-tight text-slate-900">محطتك الأولى لتسوية الحسابات بدقة.</h1>
-           <p className="mx-auto mt-2 max-w-2xl text-sm text-slate-500">اختر المرحلة المناسبة لمعالجة الفواتير والحوالات والفيزا</p>
+           <h1 className={`text-3xl font-black tracking-tight ${modernHome ? "text-white" : "text-slate-900"}`}>محطتك الأولى لتسوية الحسابات بدقة.</h1>
+           <p className={`mx-auto mt-2 max-w-2xl text-sm ${modernHome ? "text-slate-300" : "text-slate-500"}`}>اختر المرحلة المناسبة لمعالجة الفواتير والحوالات والفيزا</p>
           <div className="absolute left-5 top-5 flex items-center gap-2">
           {canExport && (
             <button onClick={handleExport} className="absolute left-5 top-5 flex items-center gap-2 rounded-lg bg-green-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-green-700">
@@ -3198,10 +3202,11 @@ export default function Reconciliation2({ onBack, onStageAToMain, onStageBToMain
         </div>
 
         {/* Visa workflow hub */}
-        <section className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <section className={shapeHome ? "grid grid-cols-1 gap-5 sm:grid-cols-2 xl:grid-cols-3" : "grid grid-cols-1 gap-4 md:grid-cols-2"}>
           {[
             { id: "stage-a", code: "A", title: "فرز الفواتير حسب قاعدة البيانات", description: "مطابقة اسم ومبلغ كل فاتورة مع قاعدة البيانات، ثم استخراج المطابقات ومشاكل أخرى.", color: "bg-blue-600", text: "text-blue-600" },
             { id: "stage-b", code: "B", title: "المطابقة الذكية للفواتير والحوالات", description: "فتح أداة مطابقة الفواتير والحوالات.", color: "bg-emerald-600", text: "text-emerald-600" },
+            { id: "visa-platform", code: "V", title: "مطابقة الفيزا", description: "فتح أداة مطابقة فواتير الفيزا مع الحوالات والتفويضات البنكية.", color: "bg-cyan-700", text: "text-cyan-700" },
             { id: "stage-c", code: "C", title: "مطابقة السوني كاشير (فيزا)", description: "مطابقة العمليات المعلقة واسترجاع أرقام التفويض مع بيانات الفيزا.", color: "bg-amber-600", text: "text-amber-600" },
             { id: "stage-d", code: "D", title: "مطابقة الفيزا — المرحلة الثانية", description: "مطابقة أرقام الفيزا المؤكدة مع الحوالات البنكية المعلقة.", color: "bg-indigo-600", text: "text-indigo-600" },
             { id: "stage-e", code: "E", title: "الزبائن", description: "دليل الزبائن وأرصدة الزبائن.", color: "bg-violet-600", text: "text-violet-600" },
@@ -3213,13 +3218,15 @@ export default function Reconciliation2({ onBack, onStageAToMain, onStageBToMain
             { id: "other", code: "أد", title: "أدوات مساندة", description: "معالج الكشوفات والمستندات والملاحظات.", color: "bg-slate-700", text: "text-slate-700" },
             { id: "stage-f", code: "F", title: "تحويل إيصال SoftPOS إلى Excel", description: "لصق نص الإيصال وتحويل الحركات وأرقام البطاقات والتفويض إلى ملف سوني جاهز.", color: "bg-slate-700", text: "text-slate-700" },
           ].map(stage => (
-            <button key={stage.id} onClick={() => stage.id === "stage-a" ? setStagePage("stageA") : stage.id === "stage-b" ? (onStageBToMain ? onStageBToMain() : onBack()) : stage.id === "stage-c" ? setStagePage("stageC") : stage.id === "stage-d" ? setStagePage("stageD") : stage.id === "stage-e" ? setStagePage("customers") : stage.id === "stage-f" ? setStagePage("stageF") : setStagePage(stage.id as "accounts" | "archive" | "fuel" | "transfers" | "reconciliation" | "other")}
-              className="group flex min-h-36 items-center gap-5 rounded-2xl border border-slate-200 bg-white p-5 text-right shadow-sm transition-all hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-md">
-              <span className={`flex h-14 w-14 shrink-0 items-center justify-center rounded-xl ${stage.color} text-xl font-black text-white shadow-sm`}>{stage.code}</span>
-              <span className="min-w-0 flex-1">
-                <span className={`mb-1 block text-base font-bold ${stage.text}`}>{stage.title}</span>
-                <span className="block text-xs leading-6 text-slate-500">{stage.description}</span>
-                <span className={`mt-2 block text-xs font-semibold ${stage.text}`}>فتح المرحلة ←</span>
+            <button key={stage.id} onClick={() => stage.id === "stage-a" ? setStagePage("stageA") : stage.id === "stage-b" ? (onStageBToMain ? onStageBToMain() : onBack()) : stage.id === "visa-platform" ? onNavigateToAppSection?.("visaReconciliation") : stage.id === "stage-c" ? setStagePage("stageC") : stage.id === "stage-d" ? setStagePage("stageD") : stage.id === "stage-e" ? setStagePage("customers") : stage.id === "stage-f" ? setStagePage("stageF") : setStagePage(stage.id as "accounts" | "archive" | "fuel" | "transfers" | "reconciliation" | "other")}
+                className={`group flex p-5 text-right transition-all hover:-translate-y-0.5 ${shapeHome
+                  ? "relative min-h-64 flex-col items-start gap-5 overflow-hidden rounded-[2.5rem_1rem_2.5rem_1rem] border border-white/80 bg-white/75 p-6 shadow-[0_16px_40px_rgba(15,23,42,0.08)] backdrop-blur hover:rounded-[1rem_2.5rem_1rem_2.5rem] hover:border-cyan-200 hover:bg-white hover:shadow-[0_20px_50px_rgba(15,23,42,0.14)]"
+                  : `min-h-36 items-center gap-5 ${modernHome ? "rounded-3xl border border-white/10 bg-white/5 shadow-xl backdrop-blur hover:border-amber-300/50 hover:bg-white/10 hover:shadow-2xl" : "rounded-2xl border border-slate-200 bg-white shadow-sm hover:border-slate-300 hover:shadow-md"}`}`}>
+                <span className={`flex shrink-0 items-center justify-center ${shapeHome ? "h-16 w-16 rounded-full border-[5px] border-white/80 text-2xl shadow-lg" : "h-14 w-14 rounded-xl text-xl shadow-sm"} ${stage.color} font-black text-white ${modernHome ? "ring-4 ring-white/5" : ""}`}>{stage.code}</span>
+              <span className={shapeHome ? "flex min-w-0 flex-1 flex-col items-start" : "min-w-0 flex-1"}>
+                <span className={`mb-1 block text-base font-bold ${shapeHome || !modernHome ? stage.text : "text-white"}`}>{stage.title}</span>
+                <span className={`block text-xs leading-6 ${modernHome && !shapeHome ? "text-slate-300" : "text-slate-500"}`}>{stage.description}</span>
+                <span className={`mt-2 block text-xs font-semibold ${shapeHome ? `${stage.color} rounded-full px-4 py-2 text-white shadow-sm` : modernHome ? "text-amber-300" : stage.text}`}>فتح المرحلة ←</span>
               </span>
             </button>
           ))}

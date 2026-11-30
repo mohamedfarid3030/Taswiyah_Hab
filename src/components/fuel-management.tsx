@@ -133,7 +133,7 @@ type WithdrawalDraft = Omit<FuelWithdrawal, "id"> & { id?: string }
 type CreditDraft = Omit<FuelCreditReceipt, "id"> & { id?: string }
 type DebtPaymentDraft = Omit<FuelDebtPayment, "id" | "amount"> & { id?: string; amount: number; method: "cash" | "fuel" }
 type HeldBalanceDraft = Omit<FuelHeldBalance, "id"> & { id?: string }
-type HeldFuelUsageDraft = { balanceId: string; date: string; quantity: number; notes: string }
+type HeldFuelUsageDraft = { id?: string; balanceId: string; date: string; quantity: number; notes: string }
 type FuelSaleDraft = { invoiceId: string; customerId: string; date: string; quantity: number; unitPrice: number }
 type FuelCustomerDraft = { number: string; name: string; phone: string }
 type SupplierAccountSelection = { supplierId?: string; name: string }
@@ -454,7 +454,8 @@ export function FuelManagement({ username }: { username: string }) {
     if (!query) return true
     return [withdrawal.withdrawnBy, withdrawal.purpose, withdrawal.beneficiary, invoice?.invoiceNumber, invoice?.supplier, invoice?.product, creditReceipt?.supplier, creditReceipt?.product]
       .some(value => value?.toLocaleLowerCase("ar").includes(query))
-  }), [data.withdrawals, dateFrom, dateTo, invoicesById, creditReceiptsById, search, tab])
+  }).sort((left, right) => right.date.localeCompare(left.date)),
+  [data.withdrawals, dateFrom, dateTo, invoicesById, creditReceiptsById, search, tab])
   const filteredFuelSales = useMemo(() => [...(data.sales ?? [])]
     .filter(sale => {
       if ((dateFrom && sale.date < dateFrom) || (dateTo && sale.date > dateTo)) return false
@@ -789,12 +790,28 @@ export function FuelManagement({ username }: { username: string }) {
   const submitHeldFuelUsage = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!heldFuelUsageDraft || !startBusy()) return
-    const balance = (dataRef.current.heldFuelBalances ?? []).find(item => item.id === heldFuelUsageDraft.balanceId)
+    const currentData = dataRef.current
+    const original = heldFuelUsageDraft.id
+      ? currentData.withdrawals.find(item => item.id === heldFuelUsageDraft.id && item.heldFuelBalanceId)
+      : undefined
+    if (heldFuelUsageDraft.id && !original) {
+      setError("تعذر العثور على حركة الاستهلاك المطلوب تعديلها.")
+      endBusy()
+      return
+    }
+    if (original && currentData.invoices.some(invoice =>
+      (invoice.receivableSettlementAllocations ?? []).some(allocation => allocation.withdrawalId === original.id))) {
+      setError("لا يمكن تعديل حركة استهلاك تمت مقاصتها من فاتورة. ألغِ المقاصة من الفاتورة أولاً.")
+      endBusy()
+      return
+    }
+    const balance = (currentData.heldFuelBalances ?? []).find(item => item.id === heldFuelUsageDraft.balanceId)
+    const otherWithdrawals = currentData.withdrawals.filter(item => item.id !== original?.id)
     const receipt = balance?.receiptId
-      ? (dataRef.current.creditReceipts ?? []).find(item => item.id === balance.receiptId)
+      ? (currentData.creditReceipts ?? []).find(item => item.id === balance.receiptId)
       : undefined
     const quantity = Number(heldFuelUsageDraft.quantity)
-    const available = balance ? heldBalanceRemaining(balance, dataRef.current.withdrawals) : 0
+    const available = balance ? heldBalanceRemaining(balance, otherWithdrawals) : 0
     if (!balance || (balance.receiptId && !receipt) || !heldFuelUsageDraft.date || !Number.isFinite(quantity) || quantity <= 0
       || Math.abs(quantity * 100 - toHundredths(quantity)) > 0.000001
       || toHundredths(quantity) > toHundredths(available)) {
@@ -804,12 +821,12 @@ export function FuelManagement({ username }: { username: string }) {
     }
     const consumedValue = Math.round(quantity * balance.unitPrice * 100) / 100
     const debtOutstanding = receipt
-      ? unpaidForReceipt(receipt, dataRef.current.debtPayments ?? [], dataRef.current.withdrawals)
+      ? unpaidForReceipt(receipt, currentData.debtPayments ?? [], otherWithdrawals)
       : 0
     const settledDebtAmount = receipt ? Math.min(consumedValue, debtOutstanding) : 0
     const newReceivableAmount = receipt ? Math.round((consumedValue - settledDebtAmount) * 100) / 100 : 0
     const usage: FuelWithdrawal = {
-      id: createId(),
+      id: original?.id ?? createId(),
       invoiceId: "",
       creditReceiptId: receipt?.id,
       heldFuelBalanceId: balance.id,
@@ -822,9 +839,16 @@ export function FuelManagement({ username }: { username: string }) {
       beneficiary: "الماتور",
       notes: heldFuelUsageDraft.notes.trim(),
     }
-    const next: FuelData = { ...dataRef.current, withdrawals: [usage, ...dataRef.current.withdrawals] }
+    const next: FuelData = {
+      ...currentData,
+      withdrawals: original
+        ? currentData.withdrawals.map(item => item.id === original.id ? usage : item)
+        : [usage, ...currentData.withdrawals],
+    }
     try {
-      const description = !receipt
+      const description = original
+        ? `تم تعديل استهلاك الرصيد المحفوظ عند ${heldBalancePerson(balance)}، وأُعيد احتساب الرصيد وتسوية الدين.`
+        : !receipt
         ? `تم تسجيل استهلاك ${formatQuantity(quantity)} لتر من أمانة ${balance.heldAt}، وبقي في الأمانة ${formatQuantity(available - quantity)} لتر.`
         : newReceivableAmount > 0
         ? `تم تسجيل استهلاك ${formatQuantity(quantity)} لتر: سداد ${formatMoney(settledDebtAmount)} شيكل، ودين جديد لك ${formatMoney(newReceivableAmount)} شيكل.`
@@ -1666,7 +1690,7 @@ export function FuelManagement({ username }: { username: string }) {
                 </div>
                 <div className="border-t">
                   <h3 className="px-4 pt-4 font-bold">استهلاك الرصيد وتسوية الدين</h3>
-                  {data.withdrawals.filter(item => item.heldFuelBalanceId).length === 0 ? <p className="p-4 text-sm text-slate-500">لم يُسجل استهلاك من الأرصدة المحفوظة بعد.</p> : <div className="overflow-x-auto"><table className="w-full min-w-[900px] text-right text-xs"><thead className="bg-slate-50 text-slate-600"><tr>{["التاريخ", "الشخص", "الكمية المستهلكة", "قيمة الاستهلاك", "سداد من الدين", "المتبقي لك بعد مقاصة الفواتير", "ملاحظات"].map(label => <th key={label} className="px-3 py-3 font-semibold">{label}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{data.withdrawals.filter(item => item.heldFuelBalanceId).map(item => { const balance = heldFuelBalancesById.get(item.heldFuelBalanceId ?? ""); const value = balance ? Math.round(item.quantity * balance.unitPrice * 100) / 100 : 0; return <tr key={item.id}><td className="px-3 py-3">{item.date}</td><td className="px-3 py-3">{balance ? heldBalancePerson(balance) : "—"}</td><td className="px-3 py-3">{formatQuantity(item.quantity)} لتر</td><td className="px-3 py-3">{formatMoney(value)} شيكل</td><td className="px-3 py-3">{formatMoney(item.settledDebtAmount ?? 0)} شيكل</td><td className="px-3 py-3">{formatMoney(availableReceivableForWithdrawal(item) / 100)} شيكل</td><td className="px-3 py-3">{item.notes || "—"}</td></tr> })}</tbody></table></div>}
+                  {data.withdrawals.filter(item => item.heldFuelBalanceId).length === 0 ? <p className="p-4 text-sm text-slate-500">لم يُسجل استهلاك من الأرصدة المحفوظة بعد.</p> : <div className="overflow-x-auto"><table className="w-full min-w-[1000px] text-right text-xs"><thead className="bg-slate-50 text-slate-600"><tr>{["التاريخ", "الشخص", "الكمية المستهلكة", "قيمة الاستهلاك", "سداد من الدين", "المتبقي لك بعد مقاصة الفواتير", "ملاحظات", "الإجراءات"].map(label => <th key={label} className="px-3 py-3 font-semibold">{label}</th>)}</tr></thead><tbody className="divide-y divide-slate-100">{data.withdrawals.filter(item => item.heldFuelBalanceId).map(item => { const balance = heldFuelBalancesById.get(item.heldFuelBalanceId ?? ""); const value = balance ? Math.round(item.quantity * balance.unitPrice * 100) / 100 : 0; return <tr key={item.id}><td className="px-3 py-3">{item.date}</td><td className="px-3 py-3">{balance ? heldBalancePerson(balance) : "—"}</td><td className="px-3 py-3">{formatQuantity(item.quantity)} لتر</td><td className="px-3 py-3">{formatMoney(value)} شيكل</td><td className="px-3 py-3">{formatMoney(item.settledDebtAmount ?? 0)} شيكل</td><td className="px-3 py-3">{formatMoney(availableReceivableForWithdrawal(item) / 100)} شيكل</td><td className="px-3 py-3">{item.notes || "—"}</td><td className="px-3 py-3"><div className="flex items-center gap-1"><button type="button" onClick={() => setHeldFuelUsageDraft({ id: item.id, balanceId: item.heldFuelBalanceId ?? "", date: item.date, quantity: item.quantity, notes: item.notes ?? "" })} title="تعديل الاستهلاك" aria-label="تعديل الاستهلاك" disabled={busy} className="rounded-md p-1.5 text-cyan-800 hover:bg-cyan-50 disabled:opacity-50"><Pencil className="h-4 w-4" /></button><button type="button" onClick={() => void removeWithdrawal(item)} title="حذف الاستهلاك" aria-label="حذف الاستهلاك" disabled={busy} className="rounded-md p-1.5 text-rose-700 hover:bg-rose-50 disabled:opacity-50"><Trash2 className="h-4 w-4" /></button></div></td></tr> })}</tbody></table></div>}
                 </div>
                 <div className="border-t">
                   <h3 className="px-4 pt-4 font-bold">سجل تسديدات الديون</h3>
@@ -1841,6 +1865,10 @@ export function FuelManagement({ username }: { username: string }) {
       {fuelSaleDraft && (() => {
         const invoice = data.invoices.find(item => item.id === fuelSaleDraft.invoiceId)
         const available = invoice ? remainingFor(invoice, data.withdrawals, heldFuelBalances) : 0
+        const saleableInvoices = data.invoices.filter(item =>
+          item.fuelType === "diesel"
+          && (item.id === fuelSaleDraft.invoiceId || remainingFor(item, data.withdrawals, heldFuelBalances) > 0)
+        )
         const customers = [...(data.customers ?? [])].sort((left, right) => left.number.localeCompare(right.number, undefined, { numeric: true }))
         const query = fuelSaleCustomerSearch.trim().toLocaleLowerCase("ar")
         const matchingCustomers = customers.filter(customer => !query || `${customer.number} ${customer.name} ${customer.phone}`.toLocaleLowerCase("ar").includes(query))
@@ -1854,6 +1882,22 @@ export function FuelManagement({ username }: { username: string }) {
             <header className="flex items-start justify-between gap-3"><div><h2 id="fuel-sale-title" className="text-lg font-bold">بيع سولار لزبون</h2><p className="mt-1 text-xs leading-5 text-slate-500">فاتورة الوارد {invoice?.invoiceNumber ?? "غير متاحة"} · المتاح للبيع {formatQuantity(available)} لتر. البيع ورصيد الزبون محفوظان في حسابات السولار المستقلة.</p></div><button type="button" onClick={() => setFuelSaleDraft(null)} aria-label="إغلاق" className="rounded-lg p-2 hover:bg-slate-100"><X className="h-5 w-5" /></button></header>
             {error && <p role="alert" className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">{error}</p>}
             <div className="grid gap-3 sm:grid-cols-2">
+              <label className={`${labelClass()} sm:col-span-2`}>
+                <span>فاتورة مصدر السولار</span>
+                <select
+                  required
+                  value={fuelSaleDraft.invoiceId}
+                  onChange={event => setFuelSaleDraft({ ...fuelSaleDraft, invoiceId: event.target.value })}
+                  className={inputClass()}
+                >
+                  {saleableInvoices.map(item => (
+                    <option key={item.id} value={item.id}>
+                      {item.invoiceNumber} · {item.supplier} · المتبقي {formatQuantity(remainingFor(item, data.withdrawals, heldFuelBalances))} لتر
+                    </option>
+                  ))}
+                </select>
+                <span className="font-normal text-slate-500">الكمية المسموحة تتبع المتبقي في الفاتورة المختارة، ولا يوجد سقف ثابت 20 لتر.</span>
+              </label>
               <div className="space-y-2 sm:col-span-2">
                 <label className={labelClass()}><span>ابحث عن زبون السولار</span><div className="relative"><Search className="absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" /><input type="search" value={fuelSaleCustomerSearch} onChange={event => setFuelSaleCustomerSearch(event.target.value)} placeholder="رقم الزبون أو اسمه أو هاتفه" className={`${inputClass()} pr-9`} /></div></label>
                 <select required aria-label="اختيار زبون السولار" value={fuelSaleDraft.customerId} onChange={event => setFuelSaleDraft({ ...fuelSaleDraft, customerId: event.target.value })} className={inputClass()}><option value="">اختر الزبون من الحسابات المستقلة</option>{matchingCustomers.map(customer => <option key={customer.id} value={customer.id}>{customer.number} · {customer.name}{customer.phone ? ` · ${customer.phone}` : ""}</option>)}</select>
@@ -1862,7 +1906,7 @@ export function FuelManagement({ username }: { username: string }) {
                 {selectedCustomer && <p className="rounded-lg bg-cyan-50 px-3 py-2 text-xs text-cyan-950">رصيد حساب السولار للزبون: <strong>{formatMoney(Math.abs(customerBalance))} {customerBalance < 0 ? "لصالح الزبون" : "مستحق لنا"}</strong> · {previousSales.length.toLocaleString("ar")} عملية بيع سابقة</p>}
               </div>
               <label className={labelClass()}><span>تاريخ البيع</span><input required type="date" value={fuelSaleDraft.date} onChange={event => setFuelSaleDraft({ ...fuelSaleDraft, date: event.target.value })} className={inputClass()} /></label>
-              <label className={labelClass()}><span>الكمية المباعة (لتر)</span><input required type="number" min="0.01" max={available} step="0.01" value={fuelSaleDraft.quantity || ""} onChange={event => setFuelSaleDraft({ ...fuelSaleDraft, quantity: Number(event.target.value) })} className={inputClass()} /><span className="font-normal text-slate-500">الحد الأقصى {formatQuantity(available)} لتر</span></label>
+              <label className={labelClass()}><span>الكمية المباعة (لتر)</span><input required type="number" min="0.01" max={available} step="0.01" value={fuelSaleDraft.quantity || ""} onChange={event => setFuelSaleDraft({ ...fuelSaleDraft, quantity: Number(event.target.value) })} className={inputClass()} /><span className="font-normal text-slate-500">المتاح للبيع من هذه الفاتورة: {formatQuantity(available)} لتر</span></label>
               <label className={labelClass()}><span>سعر بيع اللتر (شيكل)</span><input required type="number" min="0.01" step="0.01" value={fuelSaleDraft.unitPrice || ""} onChange={event => setFuelSaleDraft({ ...fuelSaleDraft, unitPrice: Number(event.target.value) })} className={inputClass()} /></label>
               <div className="flex items-end"><div className="w-full rounded-lg bg-emerald-50 p-3 text-sm text-emerald-950">إجمالي البيع: <strong>{formatMoney(saleTotal)} شيكل</strong></div></div>
             </div>
@@ -2028,19 +2072,22 @@ export function FuelManagement({ username }: { username: string }) {
 
       {heldFuelUsageDraft && (() => {
         const balance = heldFuelBalancesById.get(heldFuelUsageDraft.balanceId)
+        const otherWithdrawals = data.withdrawals.filter(item => item.id !== heldFuelUsageDraft.id)
         const receipt = balance?.receiptId ? creditReceiptsById.get(balance.receiptId) : undefined
         const quantity = Number(heldFuelUsageDraft.quantity || 0)
         const value = balance ? Math.round(quantity * balance.unitPrice * 100) / 100 : 0
-        const debtRemaining = receipt ? unpaidByReceipt.get(receipt.id) ?? 0 : 0
+        const debtRemaining = receipt ? unpaidForReceipt(receipt, debtPayments, otherWithdrawals) : 0
         const debtPart = Math.min(value, debtRemaining)
         const receivablePart = Math.round((value - debtPart) * 100) / 100
+        const available = balance ? heldBalanceRemaining(balance, otherWithdrawals) : 0
         return <div role="dialog" aria-modal="true" aria-labelledby="fuel-held-usage-title" className="fixed inset-0 z-[80] flex items-start justify-center overflow-y-auto bg-slate-950/50 p-4 sm:items-center"><form onSubmit={event => void submitHeldFuelUsage(event)} className="my-4 w-full max-w-lg space-y-4 rounded-2xl bg-white p-5 shadow-2xl sm:p-7">
-          <div className="flex items-center justify-between gap-3"><div><h2 id="fuel-held-usage-title" className="text-lg font-bold">تسجيل استهلاك من الرصيد عنده</h2><p className="mt-1 text-xs text-slate-500">{receipt?.supplier ?? "الشخص"} · المتبقي في الرصيد {formatQuantity(balance ? heldBalanceRemaining(balance, data.withdrawals) : 0)} لتر</p></div><button type="button" onClick={() => setHeldFuelUsageDraft(null)} aria-label="إغلاق" className="rounded-lg p-2 hover:bg-slate-100"><X className="h-5 w-5" /></button></div>
+          <div className="flex items-center justify-between gap-3"><div><h2 id="fuel-held-usage-title" className="text-lg font-bold">{heldFuelUsageDraft.id ? "تعديل استهلاك الرصيد" : "تسجيل استهلاك من الرصيد عنده"}</h2><p className="mt-1 text-xs text-slate-500">{balance ? heldBalancePerson(balance) : "الشخص"} · المتبقي في الرصيد {formatQuantity(available)} لتر</p></div><button type="button" onClick={() => setHeldFuelUsageDraft(null)} aria-label="إغلاق" className="rounded-lg p-2 hover:bg-slate-100"><X className="h-5 w-5" /></button></div>
+          {heldFuelUsageDraft.id && <label className={labelClass()}><span>الشخص / الرصيد</span><select required value={heldFuelUsageDraft.balanceId} onChange={event => setHeldFuelUsageDraft({ ...heldFuelUsageDraft, balanceId: event.target.value })} className={inputClass()}>{heldFuelBalances.map(item => <option key={item.id} value={item.id}>{heldBalancePerson(item)} · {item.product}</option>)}</select></label>}
           <label className={labelClass()}><span>تاريخ الاستهلاك</span><input required type="date" value={heldFuelUsageDraft.date} onChange={event => setHeldFuelUsageDraft({ ...heldFuelUsageDraft, date: event.target.value })} className={inputClass()} /></label>
-          <label className={labelClass()}><span>الكمية المستهلكة (لتر)</span><input required type="number" min="0.01" step="0.01" max={balance ? heldBalanceRemaining(balance, data.withdrawals) : 0} value={heldFuelUsageDraft.quantity || ""} onChange={event => setHeldFuelUsageDraft({ ...heldFuelUsageDraft, quantity: Number(event.target.value) })} className={inputClass()} /></label>
+          <label className={labelClass()}><span>الكمية المستهلكة (لتر)</span><input required type="number" min="0.01" step="0.01" max={available} value={heldFuelUsageDraft.quantity || ""} onChange={event => setHeldFuelUsageDraft({ ...heldFuelUsageDraft, quantity: Number(event.target.value) })} className={inputClass()} /></label>
           <label className={labelClass()}><span>ملاحظات (اختياري)</span><input value={heldFuelUsageDraft.notes} onChange={event => setHeldFuelUsageDraft({ ...heldFuelUsageDraft, notes: event.target.value })} className={inputClass()} /></label>
           <div className="space-y-1 rounded-xl bg-amber-50 px-4 py-3 text-sm text-amber-950"><div>قيمة الاستهلاك: <strong>{formatMoney(value)} شيكل</strong></div><div>يُخصم من دينك له: <strong>{formatMoney(debtPart)} شيكل</strong></div>{receivablePart > 0 && <div>الزيادة تصبح ديناً لك عليه: <strong>{formatMoney(receivablePart)} شيكل</strong></div>}</div>
-          <div className="flex justify-end gap-2 border-t pt-4"><button type="button" disabled={busy} onClick={() => setHeldFuelUsageDraft(null)} className="rounded-xl border px-4 py-2.5 text-sm font-semibold hover:bg-slate-50">إلغاء</button><button type="submit" disabled={busy} className="rounded-xl bg-cyan-800 px-5 py-2.5 text-sm font-semibold text-white hover:bg-cyan-900 disabled:opacity-50">{busy ? "جارٍ الحفظ..." : "حفظ الاستهلاك"}</button></div>
+          <div className="flex justify-end gap-2 border-t pt-4"><button type="button" disabled={busy} onClick={() => setHeldFuelUsageDraft(null)} className="rounded-xl border px-4 py-2.5 text-sm font-semibold hover:bg-slate-50">إلغاء</button><button type="submit" disabled={busy} className="rounded-xl bg-cyan-800 px-5 py-2.5 text-sm font-semibold text-white hover:bg-cyan-900 disabled:opacity-50">{busy ? "جارٍ الحفظ..." : heldFuelUsageDraft.id ? "حفظ التعديل" : "حفظ الاستهلاك"}</button></div>
         </form></div>
       })()}
 

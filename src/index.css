@@ -383,3 +383,200 @@
     background-color: hsl(190 70% 43%);
   }
 }
+
+.app-shell[data-dashboard-design="modern"] {
+  --background: 222 47% 8%;
+  --foreground: 210 40% 96%;
+  --card: 222 40% 12%;
+  --card-foreground: 210 40% 96%;
+  --popover: 222 40% 12%;
+  --popover-foreground: 210 40% 96%;
+  --primary: 199 89% 48%;
+  --primary-foreground: 222 47% 8%;
+  --secondary: 217 33% 17%;
+  --secondary-foreground: 210 40% 96%;
+  --muted: 217 33% 17%;
+  --muted-foreground: 215 20% 65%;
+  --border: 215 28% 22%;
+  --input: 215 28% 22%;
+  --ring: 199 89% 48%;
+  --sidebar-background: 222 47% 7%;
+  --sidebar-foreground: 210 40% 96%;
+  --sidebar-primary: 43 96% 52%;
+  --sidebar-primary-foreground: 222 47% 8%;
+  --sidebar-accent: 217 33% 15%;
+  --sidebar-accent-foreground: 210 40% 96%;
+  --sidebar-border: 215 28% 18%;
+}
+
+.app-shell[data-dashboard-design="modern"] .recon-scope {
+  background:
+    radial-gradient(circle at 12% 0%, hsl(199 89% 48% / 0.08), transparent 30rem),
+    hsl(var(--background));
+}
+
+.app-shell[data-dashboard-design="modern"] .customer-balances-page {
+  background-color: #0b1220 !important;
+}
+
+.app-shell[data-dashboard-design="modern"] .customer-balances-page > div > header:first-child {
+  background-color: #111827 !important;
+}
+
+.app-shell[data-dashboard-design="modern"] .bg-white {
+  background-color: #111827 !important;
+}
+
+.app-shell[data-dashboard-design="modern"] .bg-slate-50 {
+  background-color: #0b1220 !important;
+}
+
+.app-shell[data-dashboard-design="modern"] .bg-slate-100 {
+  background-color: #1e293b !important;
+}
+
+.app-shell[data-dashboard-design="modern"] .bg-slate-200 {
+  background-color: #334155 !important;
+}
+
+.app-shell[data-dashboard-design="modern"] :is(.border-slate-100, .border-slate-200, .border-slate-300) {
+  border-color: #334155 !important;
+}
+
+.app-shell[data-dashboard-design="modern"] :is(.text-slate-900, .text-slate-800, .text-slate-700, .text-slate-600, .text-slate-500) {
+  color: #e2e8f0 !important;
+}
+
+.app-shell[data-dashboard-design="modern"] :is(.bg-rose-50, .bg-red-50) {
+  background-color: #3b1d2b !important;
+}
+
+.app-shell[data-dashboard-design="modern"] :is(.bg-amber-50, .bg-yellow-50, .bg-orange-50) {
+  background-color: #3b2b18 !important;
+}
+
+.app-shell[data-dashboard-design="modern"] :is(.bg-emerald-50, .bg-green-50, .bg-teal-50) {
+  background-color: #12352d !important;
+}
+
+.app-shell[data-dashboard-design="modern"] :is(.bg-blue-50, .bg-cyan-50, .bg-indigo-50, .bg-violet-50, .bg-purple-50) {
+  background-color: #172a45 !important;
+}
+
+.app-shell[data-dashboard-design="modern"] :is(.text-rose-700, .text-rose-800, .text-rose-900, .text-red-700, .text-red-800, .text-red-900) {
+  color: #fda4af !important;
+}
+
+.app-shell[data-dashboard-design="modern"] :is(.text-amber-700, .text-amber-800, .text-amber-900, .text-yellow-700, .text-yellow-800, .text-orange-700, .text-orange-800) {
+  color: #fcd34d !important;
+}
+
+.app-shell[data-dashboard-design="modern"] :is(.text-emerald-700, .text-emerald-800, .text-emerald-900, .text-green-700, .text-green-800, .text-teal-700, .text-teal-800) {
+  color: #6ee7b7 !important;
+}
+
+.app-shell[data-dashboard-design="modern"] :is(.text-blue-700, .text-blue-800, .text-blue-900, .text-cyan-700, .text-cyan-800, .text-cyan-900, .text-indigo-700, .text-indigo-800, .text-violet-700, .text-violet-800, .text-purple-700, .text-purple-800) {
+  color: #93c5fd !important;
+}
+
+body:has(.app-shell[data-dashboard-design="modern"]) .taswiyah-loading-overlay {
+  background-color: rgb(11 18 32 / 95%) !important;
+}
+
+body:has(.app-shell[data-dashboard-design="modern"]) .taswiyah-loading-overlay > section {
+  border-color: #334155 !important;
+  background-color: #111827 !important;
+}
+
+body:has(.app-shell[data-dashboard-design="modern"]) .taswiyah-loading-overlay .text-slate-800 {
+  color: #e2e8f0 !important;
+}
+
+body:has(.app-shell[data-dashboard-design="modern"]) .taswiyah-loading-overlay :is(.text-slate-500, .text-slate-400) {
+  color: #94a3b8 !important;
+}
+
+.app-shell[data-dashboard-design="shapes"] {
+  --background: 190 55% 97%;
+  --foreground: 215 45% 16%;
+  --card: 0 0% 100%;
+  --card-foreground: 215 45% 16%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 215 45% 16%;
+  --primary: 190 82% 39%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 190 45% 92%;
+  --secondary-foreground: 215 45% 20%;
+  --muted: 190 35% 93%;
+  --muted-foreground: 215 20% 48%;
+  --border: 190 35% 84%;
+  --input: 190 35% 84%;
+  --ring: 190 82% 39%;
+  --sidebar-background: 190 48% 18%;
+  --sidebar-foreground: 190 35% 96%;
+  --sidebar-primary: 43 96% 52%;
+  --sidebar-primary-foreground: 190 48% 18%;
+  --sidebar-accent: 190 40% 25%;
+  --sidebar-accent-foreground: 0 0% 100%;
+  --sidebar-border: 190 35% 29%;
+  --radius: 1.5rem;
+}
+
+.app-shell[data-dashboard-design="shapes"] .recon-scope {
+  background:
+    radial-gradient(circle at 12% 0%, hsl(190 82% 39% / 0.08), transparent 30rem),
+    hsl(var(--background));
+}
+
+.app-shell[data-dashboard-design="shapes"] .customer-balances-page {
+  background-color: #f0fbfd !important;
+}
+
+.app-shell[data-dashboard-design="shapes"] .customer-balances-page > div > header:first-child {
+  border: 1px solid #c4e5eb;
+  background: linear-gradient(120deg, #fff, #ecfeff) !important;
+  color: #0f172a;
+}
+
+.app-shell[data-dashboard-design="shapes"] .customer-balances-page > div > header:first-child h1 {
+  color: #0f172a !important;
+}
+
+.app-shell[data-dashboard-design="shapes"] .customer-balances-page > div > header:first-child p {
+  color: #475569 !important;
+}
+
+.app-shell[data-dashboard-design="shapes"] .customer-balances-page > div > header:first-child > div:first-child {
+  border-color: #a5f3fc;
+  background-color: #cffafe !important;
+  color: #155e75 !important;
+}
+
+.app-shell[data-dashboard-design="shapes"] .customer-balances-page > div > header:first-child > div:last-child {
+  color: #047857 !important;
+}
+
+.app-shell[data-dashboard-design="shapes"] .bg-slate-50 {
+  background-color: #f0fbfd !important;
+}
+
+.app-shell[data-dashboard-design="shapes"] .bg-slate-100 {
+  background-color: #e0f2f5 !important;
+}
+
+.app-shell[data-dashboard-design="shapes"] :is(.border-slate-100, .border-slate-200, .border-slate-300) {
+  border-color: #c4e5eb !important;
+}
+
+.app-shell[data-dashboard-design="shapes"] :is(.rounded-xl, .rounded-2xl, .rounded-3xl) {
+  border-radius: 1.5rem !important;
+}
+
+body:has(.app-shell[data-dashboard-design="shapes"]) .taswiyah-loading-overlay {
+  background-color: rgb(236 254 255 / 92%) !important;
+}
+
+body:has(.app-shell[data-dashboard-design="shapes"]) .taswiyah-loading-overlay > section {
+  border-color: #c4e5eb !important;
+  background-color: #fff !important;
+}

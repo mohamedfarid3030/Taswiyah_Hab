@@ -21240,27 +21240,27 @@ var require_router = __commonJS({
     var slice = Array.prototype.slice;
     var flatten = Array.prototype.flat;
     var methods = METHODS.map((method) => method.toLowerCase());
-    module.exports = Router6;
+    module.exports = Router7;
     module.exports.Route = Route;
-    function Router6(options) {
-      if (!(this instanceof Router6)) {
-        return new Router6(options);
+    function Router7(options) {
+      if (!(this instanceof Router7)) {
+        return new Router7(options);
       }
       const opts = options || {};
-      function router6(req, res, next) {
-        router6.handle(req, res, next);
+      function router7(req, res, next) {
+        router7.handle(req, res, next);
       }
-      Object.setPrototypeOf(router6, this);
-      router6.caseSensitive = opts.caseSensitive;
-      router6.mergeParams = opts.mergeParams;
-      router6.params = {};
-      router6.strict = opts.strict;
-      router6.stack = [];
-      return router6;
+      Object.setPrototypeOf(router7, this);
+      router7.caseSensitive = opts.caseSensitive;
+      router7.mergeParams = opts.mergeParams;
+      router7.params = {};
+      router7.strict = opts.strict;
+      router7.stack = [];
+      return router7;
     }
-    Router6.prototype = function() {
+    Router7.prototype = function() {
     };
-    Router6.prototype.param = function param(name, fn) {
+    Router7.prototype.param = function param(name, fn) {
       if (!name) {
         throw new TypeError("argument name is required");
       }
@@ -21280,7 +21280,7 @@ var require_router = __commonJS({
       params.push(fn);
       return this;
     };
-    Router6.prototype.handle = function handle(req, res, callback) {
+    Router7.prototype.handle = function handle(req, res, callback) {
       if (!callback) {
         throw new TypeError("argument callback is required");
       }
@@ -21407,7 +21407,7 @@ var require_router = __commonJS({
         }
       }
     };
-    Router6.prototype.use = function use(handler) {
+    Router7.prototype.use = function use(handler) {
       let offset = 0;
       let path2 = "/";
       if (typeof handler !== "function") {
@@ -21440,7 +21440,7 @@ var require_router = __commonJS({
       }
       return this;
     };
-    Router6.prototype.route = function route(path2) {
+    Router7.prototype.route = function route(path2) {
       const route2 = new Route(path2);
       const layer = new Layer(path2, {
         sensitive: this.caseSensitive,
@@ -21455,7 +21455,7 @@ var require_router = __commonJS({
       return route2;
     };
     methods.concat("all").forEach(function(method) {
-      Router6.prototype[method] = function(path2) {
+      Router7.prototype[method] = function(path2) {
         const route = this.route(path2);
         route[method].apply(route, slice.call(arguments, 1));
         return this;
@@ -21638,13 +21638,13 @@ var require_application = __commonJS({
     var compileTrust = require_utils3().compileTrust;
     var resolve = __require("node:path").resolve;
     var once = require_once();
-    var Router6 = require_router();
+    var Router7 = require_router();
     var slice = Array.prototype.slice;
     var flatten = Array.prototype.flat;
     var app3 = exports = module.exports = {};
     var trustProxyDefaultSymbol = "@@symbol:trust_proxy_default";
     app3.init = function init() {
-      var router6 = null;
+      var router7 = null;
       this.cache = /* @__PURE__ */ Object.create(null);
       this.engines = /* @__PURE__ */ Object.create(null);
       this.settings = /* @__PURE__ */ Object.create(null);
@@ -21653,13 +21653,13 @@ var require_application = __commonJS({
         configurable: true,
         enumerable: true,
         get: function getrouter() {
-          if (router6 === null) {
-            router6 = new Router6({
+          if (router7 === null) {
+            router7 = new Router7({
               caseSensitive: this.enabled("case sensitive routing"),
               strict: this.enabled("strict routing")
             });
           }
-          return router6;
+          return router7;
         }
       });
     };
@@ -21730,15 +21730,15 @@ var require_application = __commonJS({
       if (fns.length === 0) {
         throw new TypeError("app.use() requires a middleware function");
       }
-      var router6 = this.router;
+      var router7 = this.router;
       fns.forEach(function(fn2) {
         if (!fn2 || !fn2.handle || !fn2.set) {
-          return router6.use(path2, fn2);
+          return router7.use(path2, fn2);
         }
         debug(".use app under %s", path2);
         fn2.mountpath = path2;
         fn2.parent = this;
-        router6.use(path2, function mounted_app(req, res, next) {
+        router7.use(path2, function mounted_app(req, res, next) {
           var orig = req.app;
           fn2.handle(req, res, function(err) {
             Object.setPrototypeOf(req, orig.request);
@@ -24247,7 +24247,7 @@ var require_express = __commonJS({
     var EventEmitter = __require("node:events").EventEmitter;
     var mixin = require_merge_descriptors();
     var proto = require_application();
-    var Router6 = require_router();
+    var Router7 = require_router();
     var req = require_request();
     var res = require_response();
     exports = module.exports = createApplication;
@@ -24269,8 +24269,8 @@ var require_express = __commonJS({
     exports.application = proto;
     exports.request = req;
     exports.response = res;
-    exports.Route = Router6.Route;
-    exports.Router = Router6;
+    exports.Route = Router7.Route;
+    exports.Router = Router7;
     exports.json = bodyParser.json;
     exports.raw = bodyParser.raw;
     exports.static = require_serve_static();
@@ -33373,6 +33373,127 @@ var init_document_ai = __esm({
       }
     });
     document_ai_default = router2;
+  }
+});
+
+// src/routes/document-translate.ts
+function reserveRequest2(address) {
+  const now = Date.now();
+  let current = requestCounts2.get(address);
+  if (current && current.resetAt <= now) {
+    requestCounts2.delete(address);
+    current = void 0;
+  }
+  if (current && current.count >= requestLimit2) return false;
+  if (!current) {
+    if (requestCounts2.size >= 1e4) {
+      for (const [client, entry] of requestCounts2) if (entry.resetAt <= now) requestCounts2.delete(client);
+    }
+    if (requestCounts2.size >= 1e4) return false;
+    requestCounts2.set(address, { count: 1, resetAt: now + requestWindowMilliseconds });
+  } else {
+    current.count++;
+  }
+  return true;
+}
+function splitIntoSegments(text2) {
+  const segments = [];
+  const encoder = new TextEncoder();
+  const sections = text2.split(/(\n{2,})/u);
+  for (const section of sections) {
+    if (/^\n{2,}$/u.test(section)) {
+      segments.push(section);
+      continue;
+    }
+    let current = "";
+    const tokens = section.match(/\S+\s*/gu) ?? [];
+    for (const token of tokens) {
+      if (encoder.encode(token).length > maximumSegmentBytes) {
+        for (const character of Array.from(token)) {
+          if (encoder.encode(current + character).length > maximumSegmentBytes && current.trim()) {
+            segments.push(current.trim());
+            current = "";
+          }
+          current += character;
+        }
+      } else if (encoder.encode(current + token).length > maximumSegmentBytes && current.trim()) {
+        segments.push(current.trim());
+        current = token.trimStart();
+      } else {
+        current += token;
+      }
+    }
+    if (current.trim()) segments.push(current.trim());
+  }
+  return segments;
+}
+var import_express3, router3, requestCounts2, requestWindowMilliseconds, requestLimit2, maximumTextLength, maximumSegmentBytes, document_translate_default;
+var init_document_translate = __esm({
+  "src/routes/document-translate.ts"() {
+    "use strict";
+    import_express3 = __toESM(require_express2(), 1);
+    init_logger();
+    router3 = (0, import_express3.Router)();
+    requestCounts2 = /* @__PURE__ */ new Map();
+    requestWindowMilliseconds = 60 * 60 * 1e3;
+    requestLimit2 = 30;
+    maximumTextLength = 5e3;
+    maximumSegmentBytes = 450;
+    router3.post("/documents/translate", async (request, response) => {
+      if (!request.body || typeof request.body !== "object" || Array.isArray(request.body)) {
+        response.status(400).json({ error: "\u0635\u064A\u063A\u0629 \u0637\u0644\u0628 \u0627\u0644\u062A\u0631\u062C\u0645\u0629 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D\u0629." });
+        return;
+      }
+      const { text: text2, direction, consent } = request.body;
+      if (consent !== true) {
+        response.status(400).json({ error: "\u064A\u062C\u0628 \u0627\u0644\u0645\u0648\u0627\u0641\u0642\u0629 \u0639\u0644\u0649 \u0625\u0631\u0633\u0627\u0644 \u0627\u0644\u0646\u0635 \u0625\u0644\u0649 \u062E\u062F\u0645\u0629 \u0627\u0644\u062A\u0631\u062C\u0645\u0629 \u0627\u0644\u062E\u0627\u0631\u062C\u064A\u0629." });
+        return;
+      }
+      if (typeof text2 !== "string" || !text2.trim() || Array.from(text2).length > maximumTextLength) {
+        response.status(400).json({ error: "\u0627\u0644\u0646\u0635 \u0645\u0637\u0644\u0648\u0628 \u0648\u0628\u062D\u062F \u0623\u0642\u0635\u0649 5,000 \u062D\u0631\u0641 \u0644\u0643\u0644 \u0637\u0644\u0628." });
+        return;
+      }
+      if (direction !== "ar-en" && direction !== "en-ar") {
+        response.status(400).json({ error: "\u0627\u062E\u062A\u0631 \u0627\u0644\u062A\u0631\u062C\u0645\u0629 \u0645\u0646 \u0627\u0644\u0639\u0631\u0628\u064A\u0629 \u0625\u0644\u0649 \u0627\u0644\u0625\u0646\u062C\u0644\u064A\u0632\u064A\u0629 \u0623\u0648 \u0627\u0644\u0639\u0643\u0633." });
+        return;
+      }
+      if (!reserveRequest2(request.ip || "unknown")) {
+        response.status(429).json({ error: "\u062A\u0645 \u0628\u0644\u0648\u063A \u062D\u062F \u0637\u0644\u0628\u0627\u062A \u0627\u0644\u062A\u0631\u062C\u0645\u0629 \u0645\u0624\u0642\u062A\u0627\u064B. \u062D\u0627\u0648\u0644 \u0628\u0639\u062F \u0633\u0627\u0639\u0629." });
+        return;
+      }
+      const languagePair = direction === "ar-en" ? "ar|en" : "en|ar";
+      let translatedText = "";
+      try {
+        for (const segment of splitIntoSegments(text2)) {
+          if (/^\n{2,}$/u.test(segment)) {
+            translatedText += segment;
+            continue;
+          }
+          const endpoint = new URL("https://api.mymemory.translated.net/get");
+          endpoint.searchParams.set("q", segment);
+          endpoint.searchParams.set("langpair", languagePair);
+          const upstream = await fetch(endpoint, { signal: AbortSignal.timeout(2e4) });
+          if (!upstream.ok) {
+            logger.error({ status: upstream.status }, "Translation provider request failed");
+            response.status(502).json({ error: "\u062A\u0639\u0630\u0631 \u0627\u0644\u0627\u062A\u0635\u0627\u0644 \u0628\u062E\u062F\u0645\u0629 \u0627\u0644\u062A\u0631\u062C\u0645\u0629 \u0627\u0644\u062E\u0627\u0631\u062C\u064A\u0629." });
+            return;
+          }
+          const payload = await upstream.json();
+          if (payload.responseStatus !== 200 || typeof payload.responseData?.translatedText !== "string" || !payload.responseData.translatedText.trim()) {
+            logger.error({ status: payload.responseStatus }, "Translation provider returned an unsupported result");
+            response.status(502).json({ error: "\u062A\u0639\u0630\u0631 \u062A\u0631\u062C\u0645\u0629 \u0627\u0644\u0646\u0635. \u0631\u0628\u0645\u0627 \u0627\u0646\u062A\u0647\u0649 \u0627\u0644\u062D\u062F \u0627\u0644\u064A\u0648\u0645\u064A \u0644\u062E\u062F\u0645\u0629 \u0627\u0644\u062A\u0631\u062C\u0645\u0629." });
+            return;
+          }
+          if (translatedText && !translatedText.endsWith("\n")) translatedText += " ";
+          translatedText += payload.responseData.translatedText.trim();
+        }
+        response.json({ translatedText });
+      } catch (cause) {
+        logger.error({ err: cause }, "Document translation request failed");
+        response.status(502).json({ error: "\u062A\u0639\u0630\u0631 \u0627\u0644\u0627\u062A\u0635\u0627\u0644 \u0628\u062E\u062F\u0645\u0629 \u0627\u0644\u062A\u0631\u062C\u0645\u0629 \u0623\u0648 \u0627\u0646\u062A\u0647\u062A \u0645\u0647\u0644\u0629 \u0627\u0644\u0637\u0644\u0628." });
+      }
+    });
+    document_translate_default = router3;
   }
 });
 
@@ -47358,14 +47479,14 @@ function requireAdmin(request, response, next) {
   }
   next();
 }
-var import_express3, router3, scrypt, gzip, gunzip, sessionCookieName, sessionLifetimeSeconds, maximumStoredKeyLength, maximumValueSize, compressValueAboveBytes, compressedValueEncoding, legacyCompressedValueEncoding, maximumFileSize, maximumLoginFailures, loginWindowMilliseconds, loginFailures, allowedExtensions, app_storage_default;
+var import_express4, router4, scrypt, gzip, gunzip, sessionCookieName, sessionLifetimeSeconds, maximumStoredKeyLength, maximumValueSize, compressValueAboveBytes, compressedValueEncoding, legacyCompressedValueEncoding, maximumFileSize, maximumLoginFailures, loginWindowMilliseconds, loginFailures, allowedExtensions, app_storage_default;
 var init_app_storage = __esm({
   "src/routes/app-storage.ts"() {
     "use strict";
-    import_express3 = __toESM(require_express2(), 1);
+    import_express4 = __toESM(require_express2(), 1);
     init_logger();
     init_password_policy();
-    router3 = (0, import_express3.Router)();
+    router4 = (0, import_express4.Router)();
     scrypt = promisify(scryptCallback);
     gzip = promisify(gzipCallback);
     gunzip = promisify(gunzipCallback);
@@ -47411,10 +47532,10 @@ var init_app_storage = __esm({
       "tiff",
       "bmp"
     ]);
-    router3.get("/auth/config", (_request, response) => {
+    router4.get("/auth/config", (_request, response) => {
       response.json({ centralStorage: process.env.CENTRAL_STORAGE_ENABLED === "true" });
     });
-    router3.post("/auth/register", async (request, response) => {
+    router4.post("/auth/register", async (request, response) => {
       if (!authReady(response)) return;
       if (loginRateLimited(request.ip || "unknown")) {
         response.status(429).json({ error: "\u0637\u0644\u0628\u0627\u062A \u0643\u062B\u064A\u0631\u0629 \u0645\u0646 \u0647\u0630\u0627 \u0627\u0644\u0627\u062A\u0635\u0627\u0644. \u0627\u0646\u062A\u0638\u0631 15 \u062F\u0642\u064A\u0642\u0629 \u062B\u0645 \u0623\u0639\u062F \u0627\u0644\u0645\u062D\u0627\u0648\u0644\u0629." });
@@ -47460,7 +47581,7 @@ var init_app_storage = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u0625\u0646\u0634\u0627\u0621 \u0627\u0644\u062D\u0633\u0627\u0628 \u0641\u064A \u0642\u0627\u0639\u062F\u0629 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A. \u0623\u0639\u062F \u0627\u0644\u0645\u062D\u0627\u0648\u0644\u0629 \u0644\u0627\u062D\u0642\u0627\u064B." });
       }
     });
-    router3.post("/auth/login", async (request, response) => {
+    router4.post("/auth/login", async (request, response) => {
       if (!authReady(response)) return;
       const address = request.ip || "unknown";
       if (loginRateLimited(address)) {
@@ -47501,7 +47622,7 @@ var init_app_storage = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u0627\u0644\u062A\u062D\u0642\u0642 \u0645\u0646 \u0628\u064A\u0627\u0646\u0627\u062A \u0627\u0644\u062F\u062E\u0648\u0644 \u0639\u0628\u0631 \u0642\u0627\u0639\u062F\u0629 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A." });
       }
     });
-    router3.get("/auth/me", async (request, response) => {
+    router4.get("/auth/me", async (request, response) => {
       if (!authReady(response)) return;
       const session = readSession(request);
       if (!session) {
@@ -47527,7 +47648,7 @@ var init_app_storage = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u0627\u0644\u062A\u062D\u0642\u0642 \u0645\u0646 \u0627\u0644\u062C\u0644\u0633\u0629 \u0639\u0628\u0631 \u0642\u0627\u0639\u062F\u0629 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A." });
       }
     });
-    router3.post("/auth/change-password", requireSession, async (request, response) => {
+    router4.post("/auth/change-password", requireSession, async (request, response) => {
       const address = request.ip || "unknown";
       if (loginRateLimited(address)) {
         response.status(429).json({ error: "\u0645\u062D\u0627\u0648\u0644\u0627\u062A \u0643\u062B\u064A\u0631\u0629. \u0627\u0646\u062A\u0638\u0631 15 \u062F\u0642\u064A\u0642\u0629 \u062B\u0645 \u0623\u0639\u062F \u0627\u0644\u0645\u062D\u0627\u0648\u0644\u0629." });
@@ -47566,11 +47687,11 @@ var init_app_storage = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u062A\u063A\u064A\u064A\u0631 \u0643\u0644\u0645\u0629 \u0627\u0644\u0645\u0631\u0648\u0631. \u062D\u0627\u0648\u0644 \u0645\u062C\u062F\u062F\u0627\u064B." });
       }
     });
-    router3.post("/auth/logout", (_request, response) => {
+    router4.post("/auth/logout", (_request, response) => {
       clearSessionCookie(response);
       response.status(204).end();
     });
-    router3.get("/admin/users", requireSession, requireAdmin, async (_request, response) => {
+    router4.get("/admin/users", requireSession, requireAdmin, async (_request, response) => {
       try {
         const pool2 = await getDataStore();
         const { rows } = await pool2.query(
@@ -47582,7 +47703,7 @@ var init_app_storage = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u062A\u062D\u0645\u064A\u0644 \u0642\u0627\u0626\u0645\u0629 \u0627\u0644\u0645\u0633\u062A\u062E\u062F\u0645\u064A\u0646." });
       }
     });
-    router3.post("/admin/users/:id/approve", requireSession, requireAdmin, async (request, response) => {
+    router4.post("/admin/users/:id/approve", requireSession, requireAdmin, async (request, response) => {
       try {
         const pool2 = await getDataStore();
         const result = await pool2.query(
@@ -47599,7 +47720,7 @@ var init_app_storage = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u0627\u0639\u062A\u0645\u0627\u062F \u0627\u0644\u062D\u0633\u0627\u0628." });
       }
     });
-    router3.post("/admin/users/:id/reject", requireSession, requireAdmin, async (request, response) => {
+    router4.post("/admin/users/:id/reject", requireSession, requireAdmin, async (request, response) => {
       try {
         const pool2 = await getDataStore();
         const result = await pool2.query(
@@ -47616,7 +47737,7 @@ var init_app_storage = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u0631\u0641\u0636 \u0627\u0644\u062D\u0633\u0627\u0628." });
       }
     });
-    router3.get("/storage/:key", requireSession, async (request, response) => {
+    router4.get("/storage/:key", requireSession, async (request, response) => {
       const key = request.params.key;
       if (key.length > maximumStoredKeyLength) {
         response.status(400).json({ error: "\u0645\u0641\u062A\u0627\u062D \u0627\u0644\u062A\u062E\u0632\u064A\u0646 \u0637\u0648\u064A\u0644 \u062C\u062F\u0627\u064B." });
@@ -47676,7 +47797,7 @@ var init_app_storage = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631\u062A \u0642\u0631\u0627\u0621\u0629 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A \u0645\u0646 \u0642\u0627\u0639\u062F\u0629 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A. \u0623\u0639\u062F \u0627\u0644\u0645\u062D\u0627\u0648\u0644\u0629." });
       }
     });
-    router3.put("/storage/:key", requireSession, async (request, response) => {
+    router4.put("/storage/:key", requireSession, async (request, response) => {
       const key = request.params.key;
       if (key.length > maximumStoredKeyLength || !Object.prototype.hasOwnProperty.call(request.body ?? {}, "value")) {
         response.status(400).json({ error: "\u0637\u0644\u0628 \u0627\u0644\u062A\u062E\u0632\u064A\u0646 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D." });
@@ -47708,7 +47829,7 @@ var init_app_storage = __esm({
         response.status(503).json({ error: message });
       }
     });
-    router3.delete("/storage/:key", requireSession, async (request, response) => {
+    router4.delete("/storage/:key", requireSession, async (request, response) => {
       const key = request.params.key;
       if (key.length > maximumStoredKeyLength) {
         response.status(400).json({ error: "\u0645\u0641\u062A\u0627\u062D \u0627\u0644\u062A\u062E\u0632\u064A\u0646 \u0637\u0648\u064A\u0644 \u062C\u062F\u0627\u064B." });
@@ -47723,7 +47844,7 @@ var init_app_storage = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u062D\u0630\u0641 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A \u0645\u0646 \u0642\u0627\u0639\u062F\u0629 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A." });
       }
     });
-    router3.get("/files", requireSession, async (request, response) => {
+    router4.get("/files", requireSession, async (request, response) => {
       try {
         const pool2 = await getDataStore();
         const { rows } = await pool2.query(
@@ -47738,11 +47859,11 @@ var init_app_storage = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u062A\u062D\u0645\u064A\u0644 \u0645\u0644\u0641\u0627\u062A\u0643 \u0645\u0646 \u0642\u0627\u0639\u062F\u0629 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A." });
       }
     });
-    router3.post(
+    router4.post(
       "/files",
       requireSession,
       (request, response, next) => {
-        import_express3.default.raw({ type: "*/*", limit: maximumFileSize })(request, response, (error) => {
+        import_express4.default.raw({ type: "*/*", limit: maximumFileSize })(request, response, (error) => {
           if (!error) {
             next();
             return;
@@ -47791,7 +47912,7 @@ var init_app_storage = __esm({
         }
       }
     );
-    router3.get("/files/:id", requireSession, async (request, response) => {
+    router4.get("/files/:id", requireSession, async (request, response) => {
       try {
         const pool2 = await getDataStore();
         const { rows } = await pool2.query(
@@ -47814,7 +47935,7 @@ var init_app_storage = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u062A\u0646\u0632\u064A\u0644 \u0627\u0644\u0645\u0644\u0641 \u0645\u0646 \u0642\u0627\u0639\u062F\u0629 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A." });
       }
     });
-    router3.delete("/files/:id", requireSession, async (request, response) => {
+    router4.delete("/files/:id", requireSession, async (request, response) => {
       try {
         const pool2 = await getDataStore();
         const result = await pool2.query("DELETE FROM user_files WHERE id = $1 AND owner = $2", [
@@ -47831,7 +47952,7 @@ var init_app_storage = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u062D\u0630\u0641 \u0627\u0644\u0645\u0644\u0641 \u0645\u0646 \u0642\u0627\u0639\u062F\u0629 \u0627\u0644\u0628\u064A\u0627\u0646\u0627\u062A." });
       }
     });
-    app_storage_default = router3;
+    app_storage_default = router4;
   }
 });
 
@@ -47887,24 +48008,24 @@ function recordFailedPin(address) {
 function clearFailedPin(address) {
   failedPinAttempts.delete(address);
 }
-var import_express4, router4, kioskConfigKey, staffKey, failedPinAttempts, pinFailureLimit, pinFailureWindowMs, publicPunchBody, attendance_default;
+var import_express5, router5, kioskConfigKey, staffKey, failedPinAttempts, pinFailureLimit, pinFailureWindowMs, publicPunchBody, attendance_default;
 var init_attendance = __esm({
   "src/routes/attendance.ts"() {
     "use strict";
-    import_express4 = __toESM(require_express2(), 1);
+    import_express5 = __toESM(require_express2(), 1);
     init_logger();
     init_app_storage();
-    router4 = (0, import_express4.Router)();
+    router5 = (0, import_express5.Router)();
     kioskConfigKey = "attendance:kiosk_config";
     staffKey = "attendance:staff";
     failedPinAttempts = /* @__PURE__ */ new Map();
     pinFailureLimit = 10;
     pinFailureWindowMs = 15 * 60 * 1e3;
-    router4.use((_request, response, next) => {
+    router5.use((_request, response, next) => {
       response.setHeader("Cache-Control", "no-store");
       next();
     });
-    router4.get("/attendance/admin/kiosk", requireSession, async (request, response) => {
+    router5.get("/attendance/admin/kiosk", requireSession, async (request, response) => {
       try {
         const pool2 = await getDataStore();
         const { rows } = await pool2.query(
@@ -47918,7 +48039,7 @@ var init_attendance = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u062A\u062D\u0645\u064A\u0644 \u0625\u0639\u062F\u0627\u062F\u0627\u062A \u0631\u0627\u0628\u0637 \u062A\u0633\u062C\u064A\u0644 \u0627\u0644\u062D\u0636\u0648\u0631." });
       }
     });
-    router4.post("/attendance/admin/kiosk", requireSession, async (request, response) => {
+    router5.post("/attendance/admin/kiosk", requireSession, async (request, response) => {
       const token = randomBytes2(32).toString("hex");
       const key = `attendance:kiosk:${token}`;
       try {
@@ -47962,7 +48083,7 @@ var init_attendance = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u0625\u0646\u0634\u0627\u0621 \u0631\u0627\u0628\u0637 \u062A\u0633\u062C\u064A\u0644 \u0627\u0644\u062D\u0636\u0648\u0631." });
       }
     });
-    router4.get("/attendance/admin/staff", requireSession, async (request, response) => {
+    router5.get("/attendance/admin/staff", requireSession, async (request, response) => {
       try {
         const pool2 = await getDataStore();
         const { rows } = await pool2.query(
@@ -47982,7 +48103,7 @@ var init_attendance = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u062A\u062D\u0645\u064A\u0644 \u0625\u0639\u062F\u0627\u062F\u0627\u062A \u0623\u0631\u0642\u0627\u0645 \u0627\u0644\u0645\u0648\u0638\u0641\u064A\u0646 \u0627\u0644\u0633\u0631\u064A\u0629." });
       }
     });
-    router4.put("/attendance/admin/staff", requireSession, async (request, response) => {
+    router5.put("/attendance/admin/staff", requireSession, async (request, response) => {
       const input = request.body?.employees;
       if (!Array.isArray(input) || input.length > 1e3) {
         response.status(400).json({ error: "\u0642\u0627\u0626\u0645\u0629 \u0627\u0644\u0645\u0648\u0638\u0641\u064A\u0646 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D\u0629." });
@@ -48036,7 +48157,7 @@ var init_attendance = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u062D\u0641\u0638 \u0623\u0631\u0642\u0627\u0645 \u0627\u0644\u0645\u0648\u0638\u0641\u064A\u0646 \u0627\u0644\u0633\u0631\u064A\u0629." });
       }
     });
-    router4.get("/attendance/admin/records/employees", requireSession, async (request, response) => {
+    router5.get("/attendance/admin/records/employees", requireSession, async (request, response) => {
       const ownerId = request.appUser.id;
       const prefix = `attendance:records:${ownerId}:`;
       try {
@@ -48063,7 +48184,7 @@ var init_attendance = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u062A\u062D\u0645\u064A\u0644 \u0642\u0627\u0626\u0645\u0629 \u0645\u0648\u0638\u0641\u064A \u0633\u062C\u0644 \u0627\u0644\u062D\u0636\u0648\u0631." });
       }
     });
-    router4.get("/attendance/admin/records", requireSession, async (request, response) => {
+    router5.get("/attendance/admin/records", requireSession, async (request, response) => {
       const from = request.query.from;
       const to = request.query.to;
       if (!isValidDate(from) || !isValidDate(to) || from > to) {
@@ -48101,7 +48222,7 @@ var init_attendance = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u062A\u062D\u0645\u064A\u0644 \u062A\u0642\u0631\u064A\u0631 \u0627\u0644\u062D\u0636\u0648\u0631." });
       }
     });
-    router4.delete("/attendance/admin/records", requireSession, async (request, response) => {
+    router5.delete("/attendance/admin/records", requireSession, async (request, response) => {
       const employeeId = request.body?.employeeId;
       if (employeeId !== void 0 && (typeof employeeId !== "string" || employeeId.length < 1 || employeeId.length > 128) || request.body?.confirmation !== "DELETE_ATTENDANCE_RECORDS") {
         response.status(400).json({ error: "\u0637\u0644\u0628 \u062D\u0630\u0641 \u0633\u062C\u0644 \u0627\u0644\u062D\u0636\u0648\u0631 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D \u0623\u0648 \u0644\u0645 \u064A\u062A\u0645 \u062A\u0623\u0643\u064A\u062F\u0647." });
@@ -48146,8 +48267,8 @@ var init_attendance = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u062D\u0630\u0641 \u0633\u062C\u0644 \u0627\u0644\u062D\u0636\u0648\u0631. \u0644\u0645 \u064A\u062A\u0645 \u0627\u0639\u062A\u0645\u0627\u062F \u0627\u0644\u0639\u0645\u0644\u064A\u0629." });
       }
     });
-    publicPunchBody = import_express4.default.json({ limit: "8kb" });
-    router4.post("/attendance/public/:token/punch", publicPunchBody, async (request, response) => {
+    publicPunchBody = import_express5.default.json({ limit: "8kb" });
+    router5.post("/attendance/public/:token/punch", publicPunchBody, async (request, response) => {
       const address = request.ip || "unknown";
       const tokenParam = request.params.token;
       const token = Array.isArray(tokenParam) ? tokenParam[0] ?? "" : tokenParam;
@@ -48243,26 +48364,28 @@ var init_attendance = __esm({
         response.status(503).json({ error: "\u062A\u0639\u0630\u0631 \u062A\u0633\u062C\u064A\u0644 \u0627\u0644\u062D\u0631\u0643\u0629 \u062D\u0627\u0644\u064A\u0627\u064B. \u0623\u0639\u062F \u0627\u0644\u0645\u062D\u0627\u0648\u0644\u0629 \u0628\u0639\u062F \u0642\u0644\u064A\u0644." });
       }
     });
-    attendance_default = router4;
+    attendance_default = router5;
   }
 });
 
 // src/routes/index.ts
-var import_express5, router5, routes_default;
+var import_express6, router6, routes_default;
 var init_routes = __esm({
   "src/routes/index.ts"() {
     "use strict";
-    import_express5 = __toESM(require_express2(), 1);
+    import_express6 = __toESM(require_express2(), 1);
     init_health();
     init_document_ai();
+    init_document_translate();
     init_app_storage();
     init_attendance();
-    router5 = (0, import_express5.Router)();
-    router5.use(health_default);
-    router5.use(document_ai_default);
-    router5.use(app_storage_default);
-    router5.use(attendance_default);
-    routes_default = router5;
+    router6 = (0, import_express6.Router)();
+    router6.use(health_default);
+    router6.use(document_ai_default);
+    router6.use(document_translate_default);
+    router6.use(app_storage_default);
+    router6.use(attendance_default);
+    routes_default = router6;
   }
 });
 
@@ -48285,16 +48408,16 @@ function configuredAppOrigin() {
   }
   return origin.origin;
 }
-var import_express6, import_cors, import_pino_http, app, app_default;
+var import_express7, import_cors, import_pino_http, app, app_default;
 var init_app = __esm({
   "src/app.ts"() {
     "use strict";
-    import_express6 = __toESM(require_express2(), 1);
+    import_express7 = __toESM(require_express2(), 1);
     import_cors = __toESM(require_lib3(), 1);
     import_pino_http = __toESM(require_logger(), 1);
     init_routes();
     init_logger();
-    app = (0, import_express6.default)();
+    app = (0, import_express7.default)();
     app.set("trust proxy", process.env.TRUST_PROXY === "true");
     app.disable("x-powered-by");
     app.use((_request, response, next) => {
@@ -48331,10 +48454,10 @@ var init_app = __esm({
       methods: ["GET", "HEAD", "POST", "PUT", "DELETE"],
       allowedHeaders: ["Content-Type", "X-File-Name", "X-File-Type"]
     }));
-    app.use("/api/documents/ocr", import_express6.default.json({ limit: "8mb" }));
-    app.use("/api/storage", import_express6.default.json({ limit: "160mb" }));
-    app.use(import_express6.default.json({ limit: "512kb" }));
-    app.use(import_express6.default.urlencoded({ extended: true, limit: "100kb", parameterLimit: 100 }));
+    app.use("/api/documents/ocr", import_express7.default.json({ limit: "8mb" }));
+    app.use("/api/storage", import_express7.default.json({ limit: "160mb" }));
+    app.use(import_express7.default.json({ limit: "512kb" }));
+    app.use(import_express7.default.urlencoded({ extended: true, limit: "100kb", parameterLimit: 100 }));
     app.use("/api", routes_default);
     app_default = app;
   }

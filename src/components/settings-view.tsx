@@ -4,6 +4,7 @@ import { Trash2, Database, ShieldAlert, LockKeyhole, Check, Clock3 } from "lucid
 import { useState, type FormEvent } from "react"
 import { SAFETY_AUDIT_KEY, SAFETY_LOCK_KEY, SAFETY_PASSWORDS_KEY, saveSafetyPassword, type SafetyAuditEntry } from "../lib/safety-audit"
 import { passwordPolicyError } from "../lib/password-policy"
+import { DASHBOARD_DESIGN_STORAGE_KEY, type DashboardDesign } from "../lib/dashboard-design"
 import type { MissingCustomerPolicy } from "./customer-balances"
 
 function PasswordChangeForm({
@@ -107,6 +108,8 @@ export function SettingsView({
   customerPolicyReady,
   customerPolicyError,
   onCustomerMissingPolicyChange,
+  dashboardDesign,
+  onDashboardDesignChange,
   username,
 }: {
   safetyLocked: boolean
@@ -119,6 +122,8 @@ export function SettingsView({
   customerPolicyReady: boolean
   customerPolicyError: string
   onCustomerMissingPolicyChange: (policy: MissingCustomerPolicy) => void
+  dashboardDesign: DashboardDesign
+  onDashboardDesignChange: (design: DashboardDesign) => void
   username: string | null
 }) {
   const [cleared, setCleared] = useState(false)
@@ -128,7 +133,7 @@ export function SettingsView({
 
   const clearReconData = () => {
     const normalizedUsername = (username ?? "").normalize("NFKC").trim().toLocaleLowerCase("en-US")
-    const keep = new Set(["recon_auth", "recon_credentials", "recon_sidebar_collapsed", SAFETY_AUDIT_KEY, SAFETY_LOCK_KEY, SAFETY_PASSWORDS_KEY, `customer_balances_missing_policy:${normalizedUsername}`])
+    const keep = new Set(["recon_auth", "recon_credentials", "recon_sidebar_collapsed", DASHBOARD_DESIGN_STORAGE_KEY, SAFETY_AUDIT_KEY, SAFETY_LOCK_KEY, SAFETY_PASSWORDS_KEY, `customer_balances_missing_policy:${normalizedUsername}`])
     try {
       Object.keys(localStorage)
         .filter((k) => !keep.has(k))
@@ -152,6 +157,58 @@ export function SettingsView({
       </header>
 
       <div className="space-y-4">
+        <section className="space-y-4 rounded-xl border border-border bg-card p-5">
+          <div>
+            <h2 className="text-sm font-semibold">تصميم الصفحة الرئيسية</h2>
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">اختر التصميم الذي تفضله لواجهة منصة التسوية الرئيسية.</p>
+          </div>
+          <fieldset className="grid gap-3 sm:grid-cols-3">
+            <legend className="sr-only">اختيار تصميم الصفحة الرئيسية</legend>
+            <label className={`cursor-pointer rounded-xl border bg-background p-4 transition ${dashboardDesign === "classic" ? "border-primary ring-1 ring-primary/30" : "border-border hover:border-primary/50"}`}>
+              <span className="flex items-center gap-2">
+                <input
+                  type="radio"
+                  name="dashboard-design"
+                  value="classic"
+                  checked={dashboardDesign === "classic"}
+                  onChange={() => onDashboardDesignChange("classic")}
+                  className="h-4 w-4 accent-primary"
+                />
+                <span className="text-sm font-semibold">التصميم الطبيعي</span>
+              </span>
+              <span className="mt-2 block text-xs leading-5 text-muted-foreground">الواجهة الفاتحة الحالية.</span>
+            </label>
+            <label className={`cursor-pointer rounded-xl border bg-background p-4 transition ${dashboardDesign === "modern" ? "border-primary ring-1 ring-primary/30" : "border-border hover:border-primary/50"}`}>
+              <span className="flex items-center gap-2">
+                <input
+                  type="radio"
+                  name="dashboard-design"
+                  value="modern"
+                  checked={dashboardDesign === "modern"}
+                  onChange={() => onDashboardDesignChange("modern")}
+                  className="h-4 w-4 accent-primary"
+                />
+                <span className="text-sm font-semibold">التصميم الجديد</span>
+              </span>
+              <span className="mt-2 block text-xs leading-5 text-muted-foreground">واجهة داكنة عصرية ببطاقات بارزة.</span>
+            </label>
+            <label className={`cursor-pointer rounded-xl border bg-background p-4 transition ${dashboardDesign === "shapes" ? "border-primary ring-1 ring-primary/30" : "border-border hover:border-primary/50"}`}>
+              <span className="flex items-center gap-2">
+                <input
+                  type="radio"
+                  name="dashboard-design"
+                  value="shapes"
+                  checked={dashboardDesign === "shapes"}
+                  onChange={() => onDashboardDesignChange("shapes")}
+                  className="h-4 w-4 accent-primary"
+                />
+                <span className="text-sm font-semibold">التصميم الجديد الثاني</span>
+              </span>
+              <span className="mt-2 block text-xs leading-5 text-muted-foreground">بطاقات طويلة مستديرة بتخطيط مختلف.</span>
+            </label>
+          </fieldset>
+        </section>
+
         <section className="space-y-4 rounded-xl border border-cyan-200 bg-cyan-50/60 p-5">
           <div>
             <h2 className="text-sm font-semibold text-cyan-950">طريقة تحديث أرصدة الزبائن</h2>

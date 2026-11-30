@@ -3,10 +3,11 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react"
 import * as XLSX from "xlsx"
 import * as XLSXStyle from "xlsx-js-style"
-import { AlertTriangle, Bell, BellRing, Check, ChevronDown, Download, FileSpreadsheet, Filter, History, MessageCircle, Pencil, Plus, Search, ShieldCheck, Trash2, Upload, Users, X } from "lucide-react"
+import { AlertTriangle, Bell, BellRing, Check, ChartNoAxesCombined, ChevronDown, Download, FileSpreadsheet, Filter, History, MessageCircle, Pencil, Plus, Search, ShieldCheck, Trash2, Upload, Users, X } from "lucide-react"
 import { centralStorageEnabled, centralStorageGet, centralStorageSet, verifyUserPassword } from "../lib/central-storage"
 import { readCustomerBalancePdf } from "../lib/customer-balance-pdf"
 import { REPORT_LOGO_PRINT_STYLES, reportLogoMarkup } from "../lib/report-branding"
+import { CustomerDebtAnalysis } from "./customer-debt-analysis"
 import { useGlobalLoading } from "./global-loading"
 
 type CustomerAction = {
@@ -97,7 +98,7 @@ type CustomerNote = {
   agreements: CustomerAgreement[]
 }
 
-type CustomerBalance = {
+export type CustomerBalance = {
   customerNumber: string
   name: string
   paymentClassification?: PaymentClassification
@@ -668,7 +669,7 @@ type CustomerBalanceChange = {
   status: "added" | "changed" | "missing"
 }
 
-type CustomerBalanceUpdate = {
+export type CustomerBalanceUpdate = {
   id: string
   fileName: string
   importedAt: string
@@ -2077,7 +2078,7 @@ export function CustomerBalances({
   const [customerShortcutNumber, setCustomerShortcutNumber] = useState<string | null>(null)
   const [statementCustomerNumber, setStatementCustomerNumber] = useState<string | null>(null)
   const [bulkAudienceOpen, setBulkAudienceOpen] = useState(false)
-  const [bulkAudience, setBulkAudience] = useState<"all" | "exclude_blocked">("all")
+  const [bulkAudience, setBulkAudience] = useState<"all" | "exclude_blocked" | "selected">("all")
   const [bulkSendMode, setBulkSendMode] = useState<"message" | "image">("message")
   const [bulkCardTemplate, setBulkCardTemplate] = useState<CustomerCardTemplate>("modern")
   const [bulkMessageType, setBulkMessageType] = useState("statement")
@@ -2127,6 +2128,7 @@ export function CustomerBalances({
   const [reportAmountFrom, setReportAmountFrom] = useState("")
   const [reportAmountTo, setReportAmountTo] = useState("")
   const [balanceHistory, setBalanceHistory] = useState<CustomerBalanceUpdate[]>([])
+  const [debtAnalysisTool, setDebtAnalysisTool] = useState<"statement" | "balances" | null>(null)
   const [loadedBalanceHistoryKey, setLoadedBalanceHistoryKey] = useState<string | null>(null)
   const [balanceHistoryOpen, setBalanceHistoryOpen] = useState(false)
   const [selectedBalanceUpdateId, setSelectedBalanceUpdateId] = useState<string | null>(null)
@@ -2157,13 +2159,50 @@ export function CustomerBalances({
   const bulkAudienceRecords = useMemo(() => {
     const records = dataset?.records ?? []
     if (bulkAudience === "all") return records
+    if (bulkAudience === "selected") {
+      const selectedNumbers = new Set(selectedCustomerNumbers)
+      return records.filter(record => selectedNumbers.has(record.customerNumber))
+    }
     const blockedNumbers = new Set(blockedCustomers.map(customer => customer.customerNumber))
     return records.filter(record => !blockedNumbers.has(record.customerNumber))
-  }, [dataset, blockedCustomers, bulkAudience])
+  }, [dataset, blockedCustomers, bulkAudience, selectedCustomerNumbers])
   const bulkEligibleRecords = useMemo(() => bulkAudienceRecords.filter(record =>
     !!whatsappUrl(record.phone) &&
     (bulkSendMode === "image" || bulkMessageType !== "weekly_installment" || !!weeklyInstallmentAmount(record)),
   ), [bulkAudienceRecords, bulkMessageType, bulkSendMode])
+  const exportBulkRecipientsExcel = () => {
+    if (bulkSendMode !== "message" || !bulkEligibleRecords.length) {
+      setBulkQueueError("لا يوجد مستلمون محددون مؤهلون للتصدير.")
+      return
+    }
+    const recipientRows = bulkEligibleRecords.map(record => [
+      whatsappNumberDigits(record.phone),
+      record.name,
+      customerMessage(record, selectedBulkMessageTemplate, String(weeklyInstallmentAmount(record) ?? "")),
+    ])
+    const recipientsSheet = XLSX.utils.aoa_to_sheet([
+      ["رقم الجوال", "اسم الزبون", "الرسالة"],
+      ...recipientRows,
+    ])
+    recipientsSheet["!cols"] = [{ wch: 20 }, { wch: 28 }, { wch: 90 }]
+    recipientsSheet["!autofilter"] = { ref: `A1:C${recipientRows.length + 1}` }
+    recipientsSheet["!freeze"] = { xSplit: 0, ySplit: 1, topLeftCell: "A2", activePane: "bottomLeft", state: "frozen" }
+    const instructionsSheet = XLSX.utils.aoa_to_sheet([
+      ["تعليمات الاستخدام"],
+      ["1", "ارفع هذا الملف إلى منصة الإرسال بصيغة XLSX. وتدعم المنصة أيضاً XLS أو CSV."],
+      ["2", "رقم الجوال في العمود الأول مكتوب مع المفتاح الدولي."],
+      ["3", "لا تدمج خلايا الملف ولا تغيّر ترتيب الأعمدة."],
+      ["4", "الصف الأول للعناوين، وتبدأ أرقام المستلمين من الصف الثاني في العمود الأول."],
+      ["5", "اختر هذا الملف في منصة الإرسال ثم ابدأ الاستيراد."],
+    ])
+    instructionsSheet["!cols"] = [{ wch: 8 }, { wch: 100 }]
+    instructionsSheet["!freeze"] = { xSplit: 0, ySplit: 1, topLeftCell: "A2", activePane: "bottomLeft", state: "frozen" }
+    const workbook = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(workbook, recipientsSheet, "المستلمون")
+    XLSX.utils.book_append_sheet(workbook, instructionsSheet, "تعليمات الاستخدام")
+    XLSX.writeFile(workbook, "رسائل-الزبائن-المحددون.xlsx")
+    setBulkQueueError("")
+  }
   const bulkQueueRecipient = bulkQueue?.[bulkQueueIndex]
   const selectedCustomerMessage = statementCustomer
     ? customerMessage(statementCustomer, selectedMessageTemplate, weeklyInstallmentAmountInput)
@@ -4222,7 +4261,7 @@ export function CustomerBalances({
   if (!visible) return null
 
   return (
-    <main dir="rtl" className="min-h-full bg-[#f4f7fb] px-4 py-7 text-slate-900 sm:px-7 lg:px-10">
+    <main dir="rtl" className="customer-balances-page min-h-full bg-[#f4f7fb] px-4 py-7 text-slate-900 sm:px-7 lg:px-10">
       <div className="mx-auto max-w-7xl space-y-6">
         <header className="rounded-3xl bg-[#10243c] px-6 py-8 text-white shadow-xl sm:px-9">
           <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/5 px-3 py-1.5 text-xs text-cyan-100"><ShieldCheck className="h-3.5 w-3.5" />معالجة آمنة لبيانات الزبائن</div>
@@ -4230,6 +4269,23 @@ export function CustomerBalances({
           <p className="mt-3 max-w-3xl text-sm leading-7 text-slate-300">ارفع كشف Excel أو PDF لتحديث أرصدة الزبائن برقم الزبون، وراجع نتائج OCR قبل حفظ أي تحديث من PDF.</p>
           <div className="mt-4 flex items-center gap-2 text-xs text-emerald-200"><ShieldCheck className="h-4 w-4" />{centralStorageEnabled ? "تُحفظ البيانات في مساحة حسابك" : "تُعالج البيانات وتُحفظ على هذا الجهاز"}</div>
         </header>
+
+        <section aria-label="أدوات دراسة المديونية" className="grid gap-3 md:grid-cols-2">
+          <button type="button" onClick={() => setDebtAnalysisTool("statement")} className="group flex items-center gap-4 rounded-2xl border border-cyan-200 bg-white p-4 text-right shadow-sm transition hover:-translate-y-0.5 hover:border-cyan-400 hover:shadow-md">
+            <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-cyan-700 text-white"><FileSpreadsheet className="h-5 w-5" /></span>
+            <span className="min-w-0">
+              <span className="block text-sm font-bold text-slate-900">دراسة كشف حساب زبون</span>
+              <span className="mt-1 block text-xs leading-5 text-slate-500">حلّل المدين والدفعات والتواتر وخطة السداد من كشف مفصل.</span>
+            </span>
+          </button>
+          <button type="button" onClick={() => setDebtAnalysisTool("balances")} className="group flex items-center gap-4 rounded-2xl border border-indigo-200 bg-white p-4 text-right shadow-sm transition hover:-translate-y-0.5 hover:border-indigo-400 hover:shadow-md">
+            <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-indigo-700 text-white"><ChartNoAxesCombined className="h-5 w-5" /></span>
+            <span className="min-w-0">
+              <span className="block text-sm font-bold text-slate-900">دراسة أرصدة الزبائن</span>
+              <span className="mt-1 block text-xs leading-5 text-slate-500">رتّب الزيادات والانخفاضات وصافي تغيّر الرصيد ضمن فترة تختارها.</span>
+            </span>
+          </button>
+        </section>
 
         {error && <div role="alert" className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /><span>{error}</span></div>}
         {balanceHistoryError && <div role="alert" className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /><span>{balanceHistoryError}</span></div>}
@@ -4685,6 +4741,10 @@ export function CustomerBalances({
                 <input type="radio" name="bulk-audience" checked={bulkAudience === "exclude_blocked"} onChange={() => setBulkAudience("exclude_blocked")} />
                 إرسال للجميع ما عدا المحظورين
               </label>
+              <label className={`flex cursor-pointer items-center gap-2 rounded-xl border p-3 text-sm font-semibold ${bulkAudience === "selected" ? "border-emerald-400 bg-emerald-50 text-emerald-900" : "border-slate-200"}`}>
+                <input type="radio" name="bulk-audience" checked={bulkAudience === "selected"} onChange={() => setBulkAudience("selected")} />
+                الزبائن المحددون ({selectedCustomerNumbers.length.toLocaleString("ar")})
+              </label>
             </fieldset>
             {bulkSendMode === "message" && <label className="block space-y-1 text-xs font-semibold text-slate-700">
               <span>نص الرسالة</span>
@@ -4739,6 +4799,7 @@ export function CustomerBalances({
             {bulkQueueError && <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs leading-5 text-rose-800">{bulkQueueError}</p>}
             <div className="flex flex-wrap justify-end gap-2">
               <button type="button" onClick={() => setBulkAudienceOpen(false)} className="rounded-lg border border-slate-200 px-4 py-2 text-sm font-semibold text-slate-600">إلغاء</button>
+              {bulkSendMode === "message" && bulkAudience === "selected" && <button type="button" disabled={!bulkEligibleRecords.length} onClick={exportBulkRecipientsExcel} className="inline-flex items-center gap-2 rounded-lg border border-cyan-300 px-4 py-2 text-sm font-semibold text-cyan-900 hover:bg-cyan-50 disabled:opacity-40"><FileSpreadsheet className="h-4 w-4" />تنزيل المحددين Excel</button>}
               <button type="button" disabled={!bulkEligibleRecords.length} onClick={() => {
                 const recipients = bulkEligibleRecords.map(record => ({
                   customerNumber: record.customerNumber,
@@ -5067,6 +5128,12 @@ export function CustomerBalances({
           </div>
         </section>
       </div>}
+      {debtAnalysisTool && <CustomerDebtAnalysis
+        initialTool={debtAnalysisTool}
+        records={dataset?.records ?? []}
+        balanceUpdates={balanceHistory}
+        onClose={() => setDebtAnalysisTool(null)}
+      />}
     </main>
   )
 }

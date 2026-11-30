@@ -11,15 +11,36 @@ import { clearStageASourceFiles, getStageASourceFiles } from "../lib/stage-a-sou
 import { TASWIYAH_LOGO_PATH } from "../lib/report-branding";
 import { useGlobalLoading } from "./global-loading";
 import type { ViewId } from "./app-sidebar";
+import type { DashboardDesign } from "../lib/dashboard-design"
 
 const Reconciliation2 = lazy(() => import("./Reconciliation2"));
 
 // ─── Excel helpers ────────────────────────────────────────────────────────────
-function readFileBuf(f: File): Promise<ArrayBuffer> {
+function abortError(): DOMException {
+  return new DOMException("تم إلغاء رفع الملف.", "AbortError");
+}
+function readFileBuf(f: File, signal?: AbortSignal): Promise<ArrayBuffer> {
   return new Promise((res, rej) => {
     const r = new FileReader();
-    r.onload = (e) => res(e.target!.result as ArrayBuffer);
-    r.onerror = () => rej(new Error("فشل قراءة الملف"));
+    let settled = false;
+    const finish = (callback: () => void) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      callback();
+    };
+    const onAbort = () => {
+      if (r.readyState === FileReader.LOADING) r.abort();
+      else finish(() => rej(abortError()));
+    };
+    r.onload = (e) => finish(() => res(e.target!.result as ArrayBuffer));
+    r.onerror = () => finish(() => rej(new Error("فشل قراءة الملف")));
+    r.onabort = () => finish(() => rej(abortError()));
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
     r.readAsArrayBuffer(f);
   });
 }
@@ -88,6 +109,9 @@ function toNum(v: unknown): number {
 }
 function fmtNum(n: number) {
   return n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+function roundReportAmount(value: number) {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
 interface MatchReviewItem {
@@ -424,6 +448,18 @@ export interface CashierRow {
   _fileSessionId?: number;
 }
 
+export interface CrossChannelTransfer {
+  cashierKey: string;
+  bankKey: string;
+  sourceAccount: string;
+  targetAccount: string;
+  amount: number;
+  debit: number;
+  credit: number;
+  date: string;
+  processedAt: string;
+}
+
 function defaultReferenceForRow(row: BankRow | CashierRow): string {
   if (row.defaultRef) return row.defaultRef;
   const isBank = "rawAmount" in row;
@@ -449,6 +485,51 @@ function DefaultReferenceButton({ row, onOpen }: {
     >
       {reference}
     </button>
+  );
+}
+
+function ReferenceDetailCard({ row, heading }: { row: BankRow | CashierRow; heading: string }) {
+  const isBank = "rawAmount" in row;
+  const name = isBank ? row.description : row.name;
+  const amount = isBank ? row.rawAmount : row.matchAmount;
+  const accountType = row.accountType || (!isBank ? row.category : "") || "—";
+  const amountColor = row.type === "مدفوع" ? "text-red-700" : "text-green-700";
+  return (
+    <article className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 shadow-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${isBank ? "bg-blue-50 text-blue-700" : "bg-emerald-50 text-emerald-700"}`}>
+            {isBank ? "حوالة" : "فاتورة"}
+          </span>
+          <span className="text-[10px] font-medium text-muted-foreground">{heading}</span>
+        </div>
+        <span className="font-mono text-[10px] font-semibold text-indigo-700">{defaultReferenceForRow(row)}</span>
+      </div>
+      <p className="mt-2 truncate text-sm font-bold text-slate-800" title={name}>{name || "—"}</p>
+      <dl className={`mt-3 grid grid-cols-2 gap-2 text-xs ${isBank ? "sm:grid-cols-3" : "sm:grid-cols-4"}`}>
+        <div className="rounded-lg bg-slate-50 px-2.5 py-2">
+          <dt className="text-[10px] text-muted-foreground">المبلغ</dt>
+          <dd className={`mt-1 font-mono font-bold ${amountColor}`}>{fmtNum(amount)} ₪</dd>
+          <span className={`mt-1 inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold ${row.type === "مدفوع" ? "bg-red-50 text-red-700" : "bg-green-50 text-green-700"}`}>
+            {row.type === "مدفوع" ? "المبلغ مدفوع" : "المبلغ مستلم"}
+          </span>
+        </div>
+        <div className="rounded-lg bg-slate-50 px-2.5 py-2">
+          <dt className="text-[10px] text-muted-foreground">التاريخ</dt>
+          <dd className="mt-1 font-medium text-slate-900">{row.date || "—"}</dd>
+        </div>
+        <div className="rounded-lg bg-slate-50 px-2.5 py-2">
+          <dt className="text-[10px] text-muted-foreground">نوع الحساب</dt>
+          <dd className="mt-1 truncate font-medium text-slate-900" title={accountType}>{accountType}</dd>
+        </div>
+        {!isBank && (
+          <div className="rounded-lg bg-slate-50 px-2.5 py-2">
+            <dt className="text-[10px] text-muted-foreground">رقم المستخدم</dt>
+            <dd className="mt-1 font-mono font-medium text-slate-900">{row.userId || "—"}</dd>
+          </div>
+        )}
+      </dl>
+    </article>
   );
 }
 
@@ -885,6 +966,17 @@ function isMerchantPurchaseDescription(description: string): boolean {
     /merchant.*(?:purchase|commission)|(?:purchase|commission).*merchant/.test(normalized);
 }
 
+function isExcludedInternalTransferDescription(description: string): boolean {
+  const normalized = description.normalize("NFKC").replace(/[\u064B-\u065F\u0670\u0640]/g, "").toLowerCase();
+  return (
+    /تحويل\s*بين\s*الحسابات/.test(normalized)
+    && /محمود\s*زكي\s*احمد\s*عثمان/.test(normalized)
+  ) || (
+    /تحويل\s*بنكي\s*محفظة/.test(normalized)
+    && /wallet_mobile|bop/.test(normalized)
+  );
+}
+
 function sameBankMovement(a: BankRow, b: BankRow): boolean {
   return a.date === b.date && a.description === b.description && a.type === b.type &&
     a.debit === b.debit && a.credit === b.credit && a.rawAmount === b.rawAmount &&
@@ -904,6 +996,23 @@ function accountTypesDiffer(bankType: string, cashierType: string): boolean {
   const a = normAccountType(bankType), b = normAccountType(cashierType);
   if (!a || !b) return false;
   return a !== b;
+}
+function accountChannelKey(accountType: string): string {
+  const value = normAccountType(accountType)
+    .normalize("NFKD")
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, "")
+    .replace(/[-_]+/g, " ")
+    .replace(/\s+/g, " ");
+  if (/بنك\s*فلسطين|bank\s*of\s*palestine|palestine\s*bank|\bpals?\b|\bbop\b/.test(value)) return "palestine-bank";
+  if (/بال\s*(?:بي|باي)|pal\s*pay|palpay/.test(value)) return "palpay";
+  if (/جوال\s*(?:بي|باي)|jawwal\s*pay|jawwal/.test(value)) return "jawwal-pay";
+  if (/فيزا|visa/.test(value)) return "visa";
+  return value;
+}
+function accountChannelsDiffer(bankType: string, cashierType: string): boolean {
+  const bankChannel = accountChannelKey(bankType);
+  const cashierChannel = accountChannelKey(cashierType);
+  return !!bankChannel && !!cashierChannel && bankChannel !== cashierChannel;
 }
 function transactionDatesDiffer(bankDate: string, cashierDate: string): boolean {
   const candidates = (value: string): Set<string> => {
@@ -1475,11 +1584,25 @@ type MatchResult =
   | { type:"visa"; cashier:CashierRow }
   | { type:"jawwalPay"; cashier:CashierRow }
   | { type:"mahmoudWallet"; cashier:CashierRow }
-  | { type:"unmatchedCashier"; cashier:CashierRow; reason:"اختلاف في الاسم"|"غير موجودة في البنك" }
-  | { type:"unmatchedBank"; bank:BankRow; reason:"اختلاف في الاسم"|"الحوالة غير موجودة في الكاشير" };
+  | { type:"unmatchedCashier"; cashier:CashierRow; reason:"اختلاف في الاسم"|"غير موجودة في البنك"|"الطرف المقابل خارج الفترة المحددة" }
+  | { type:"unmatchedBank"; bank:BankRow; reason:"اختلاف في الاسم"|"الحوالة غير موجودة في الكاشير"|"الطرف المقابل خارج الفترة المحددة" };
 
-type TabId = "saved"|"pending"|"manual"|"visa"|"jawwalPay"|"mahmoudWallet"|"held"|"review"|"nonReconciliationBank"|"uCashier"|"uBank";
+type TabId = "saved"|"accountTypeDiff"|"pending"|"manual"|"visa"|"jawwalPay"|"mahmoudWallet"|"held"|"review"|"nonReconciliationBank"|"uCashier"|"uBank";
 type PageId = "upload" | "stageBChoice" | "main" | "manual" | "assist" | "report" | "recon2" | "recon2StageA" | "recon2Visa" | "splitTool" | "batchCutoff" | "clearing";
+const PAGE_VIEW: Record<PageId, ViewId> = {
+  upload: "recon",
+  stageBChoice: "recon",
+  main: "recon",
+  manual: "manual",
+  assist: "assistant",
+  report: "report",
+  recon2: "recon",
+  recon2StageA: "recon",
+  recon2Visa: "recon",
+  splitTool: "splitTool",
+  batchCutoff: "batchCutoff",
+  clearing: "clearing",
+};
 
 interface ReferenceLocation {
   id: string;
@@ -1487,6 +1610,13 @@ interface ReferenceLocation {
   detail: string;
   page: PageId;
   tab?: TabId;
+}
+
+interface ReferenceLocatorState {
+  row: BankRow | CashierRow;
+  locations: ReferenceLocation[];
+  matchStatus: string;
+  matchedRows: (BankRow | CashierRow)[];
 }
 
 interface MatchUndoSnapshot {
@@ -2268,10 +2398,12 @@ const HINTS={
 
 type MergeRole = "bank" | "cash" | "jawwalBank";
 
-async function parseAndMergeFiles(files: File[], role: MergeRole, previous?: { fileName: string; headers: string[]; rows: Record<string, unknown>[] }) {
+async function parseAndMergeFiles(files: File[], role: MergeRole, signal: AbortSignal, previous?: { fileName: string; headers: string[]; rows: Record<string, unknown>[] }) {
   if (!files.length) throw new Error("اختر ملفاً واحداً على الأقل.");
-  const buffers = await Promise.all(files.map(readFileBuf));
+  const buffers = await Promise.all(files.map(file => readFileBuf(file, signal)));
+  if (signal.aborted) throw abortError();
   const worker = new Worker(new URL("../workers/statement-parser.worker.ts", import.meta.url), { type: "module" });
+  let onAbort: (() => void) | undefined;
   try {
     const parsed = await new Promise<{ headers: string[]; rows: Record<string, unknown>[]; fileName: string }>((resolve, reject) => {
       worker.onmessage = event => {
@@ -2283,6 +2415,13 @@ async function parseAndMergeFiles(files: File[], role: MergeRole, previous?: { f
       };
       worker.onerror = event => reject(new Error(event.message || "تعذّر تشغيل معالج الملفات."));
       worker.onmessageerror = () => reject(new Error("تعذّر استلام نتيجة معالجة الملف."));
+      onAbort = () => reject(abortError());
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) {
+        signal.removeEventListener("abort", onAbort);
+        reject(abortError());
+        return;
+      }
       worker.postMessage({
         role,
         baseHeaders: previous?.headers ?? [],
@@ -2295,6 +2434,7 @@ async function parseAndMergeFiles(files: File[], role: MergeRole, previous?: { f
       fileName: previous ? `${previous.fileName} + ${parsed.fileName}` : parsed.fileName,
     };
   } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
     worker.terminate();
   }
 }
@@ -2345,6 +2485,7 @@ function Sel({ label, headers, value, onChange }: { label:string; headers:string
 // ─── Manual Workbench ──────────────────────────────────────────────────────
 type SortMode = "amount_desc" | "amount_asc" | "name";
 type MovementTypeFilter = "all" | "مدفوع" | "مستلم";
+type AccountChannelFilter = "all" | "palestine-bank" | "palpay" | "jawwal-pay";
 
 function RowNoteButton({ note, onSave }: { note?: string; onSave: (note: string) => void }) {
   const [isOpen, setIsOpen] = useState(false);
@@ -2397,6 +2538,7 @@ function ListSection({
   onOpenReference:(row:BankRow|CashierRow)=>void;
 }) {
   const [typeFilter, setTypeFilter] = useState<MovementTypeFilter>("all");
+  const [accountChannelFilter, setAccountChannelFilter] = useState<AccountChannelFilter>("all");
   const [amountFrom, setAmountFrom] = useState("");
   const [amountTo, setAmountTo] = useState("");
   const [scrollTop, setScrollTop] = useState(0);
@@ -2404,9 +2546,10 @@ function ListSection({
   const filteredRows = useMemo(() => rows.filter(row => {
     const amount = "rawAmount" in row ? row.rawAmount : row.amount;
     return (typeFilter === "all" || row.type === typeFilter) &&
+      (accountChannelFilter === "all" || accountChannelKey(row.accountType) === accountChannelFilter) &&
       (!amountFrom || amount >= Number(amountFrom)) &&
       (!amountTo || amount <= Number(amountTo));
-  }), [rows, typeFilter, amountFrom, amountTo]);
+  }), [rows, typeFilter, accountChannelFilter, amountFrom, amountTo]);
   const rowHeight = 64;
   const viewportHeight = 320;
   const firstVisibleRow = Math.max(0, Math.floor(scrollTop / rowHeight) - 5);
@@ -2415,7 +2558,7 @@ function ListSection({
   useEffect(() => {
     if (listRef.current) listRef.current.scrollTop = 0;
     setScrollTop(0);
-  }, [rows, search, typeFilter, amountFrom, amountTo, sort]);
+  }, [rows, search, typeFilter, accountChannelFilter, amountFrom, amountTo, sort]);
   return (
     <div className="space-y-2">
       <div className="flex items-center gap-2 flex-wrap">
@@ -2433,6 +2576,14 @@ function ListSection({
             <option value="all">كل الأنواع</option>
             <option value="مدفوع">مدفوع</option>
             <option value="مستلم">مستلم</option>
+          </select>
+          <select value={accountChannelFilter} onChange={event => setAccountChannelFilter(event.target.value as AccountChannelFilter)}
+            aria-label={`تصفية ${title} حسب نوع الحساب`}
+            className="text-xs border border-border rounded-lg px-2 py-1.5 bg-input-background focus:outline-none">
+            <option value="all">كل الحسابات</option>
+            <option value="palestine-bank">بنك فلسطين</option>
+            <option value="palpay">بال بي</option>
+            <option value="jawwal-pay">جوال بي</option>
           </select>
           <details className="relative">
             <summary className="cursor-pointer list-none rounded-lg border border-border bg-input-background px-3 py-1.5 text-xs">{amountFrom || amountTo ? "نطاق المبلغ · مفعّل" : "نطاق المبلغ"}</summary>
@@ -2546,6 +2697,7 @@ function ManualWorkbench({
   const [selectedCashierIds, setSelectedCashierIds] = useState<Set<string>>(new Set());
   const [noteInput, setNoteInput] = useState("");
   const [correctionTypeInput, setCorrectionTypeInput] = useState<MatchCorrectionType | "">("");
+  const [matchConfirmationNotice, setMatchConfirmationNotice] = useState("");
   const selectionUndoRef = useRef<Array<{ banks: Set<string>; cashiers: Set<string> }>>([]);
   useEffect(() => {
     if (!focusReference) return;
@@ -2607,6 +2759,7 @@ function ManualWorkbench({
       correctionType: correctionTypeInput || undefined,
       note: noteInput.trim() || undefined,
     })) return;
+    setMatchConfirmationNotice("تم تأكيد المطابقة اليدوية وحفظها فوراً ضمن المطابقات المؤكدة.");
     selectionUndoRef.current = [];
     setSelectedBankIds(new Set());
     setSelectedCashierIds(new Set());
@@ -2711,7 +2864,7 @@ function ManualWorkbench({
             <button onClick={handleMatch} disabled={!canSaveSelection}
               title="اختصار لوحة المفاتيح: B"
               className="flex items-center gap-1.5 px-4 py-2 bg-green-600 text-white rounded-lg text-sm font-medium hover:bg-green-700 disabled:opacity-40 transition-colors">
-              <Save className="w-4 h-4"/>{phoneDifference || amountDifference || dateDifference || accountTypeDifference ? "حفظ مع فرق للمراجعة" : "حفظ المطابقة (تؤكد فوراً)"}
+              <Save className="w-4 h-4"/>{phoneDifference || amountDifference || dateDifference || accountTypeDifference ? "تأكيد فوري مع تسجيل الفروقات" : "تأكيد المطابقة فوراً"}
               <kbd className="rounded border border-white/30 px-1.5 py-0.5 text-[10px]">B</kbd>
             </button>
             {(selectedBankIds.size > 0 || selectedCashierIds.size > 0) && (
@@ -2731,6 +2884,12 @@ function ManualWorkbench({
       </div>
 
       <div className="mx-auto w-full max-w-screen-2xl px-4 py-6 sm:px-6 2xl:px-10 space-y-6">
+        {matchConfirmationNotice && (
+          <div role="status" className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+            <span className="flex items-center gap-2"><Check className="h-4 w-4 shrink-0" />{matchConfirmationNotice}</span>
+            <button type="button" onClick={() => setMatchConfirmationNotice("")} aria-label="إغلاق إشعار التأكيد" className="rounded-lg p-1 hover:bg-emerald-100"><X className="h-4 w-4" /></button>
+          </div>
+        )}
         {bankRows.length===0&&cashierRows.length===0&&(
           <div className="text-center py-16 text-muted-foreground">
             <Info className="w-10 h-10 mx-auto mb-3 opacity-40"/>
@@ -2773,8 +2932,9 @@ function ManualWorkbench({
             title="اختصار لوحة المفاتيح: B"
             className="w-full py-3.5 rounded-xl font-medium flex items-center justify-center gap-2 text-sm transition-colors bg-green-600 hover:bg-green-700 text-white">
             <Save className="w-5 h-5"/>
-            حفظ {selectedBankIds.size} حوالة بنكية ↔ {selectedCashierIds.size} فاتورة كاشير (تؤكد فوراً) · B
-            {!amtMatch&&<span className="text-xs opacity-80">(مجاميع مختلفة)</span>}
+            {phoneDifference || amountDifference || dateDifference || accountTypeDifference ? "تأكيد فوري مع تسجيل الفروقات" : "تأكيد المطابقة فوراً"} · B
+            {!canSaveSelection && <span className="text-xs opacity-80">(اختر حوالة واحدة وفاتورة واحدة، أو استخدم التسوية المتعددة)</span>}
+            {canSaveSelection && !amtMatch && <span className="text-xs opacity-80">(المبالغ مختلفة)</span>}
           </button>
         )}
 
@@ -3282,10 +3442,11 @@ function ConfidenceBadge({ score }: { score?: number }) {
 }
 
 function FilterBar({
-  search, onSearch, type, onType, minAmount, onMinAmount, maxAmount, onMaxAmount
+  search, onSearch, type, onType, accountChannel, onAccountChannel, minAmount, onMinAmount, maxAmount, onMaxAmount
 }: {
   search: string; onSearch: (value: string) => void;
   type: "all" | "مدفوع" | "مستلم"; onType: (value: "all" | "مدفوع" | "مستلم") => void;
+  accountChannel: AccountChannelFilter; onAccountChannel: (value: AccountChannelFilter) => void;
   minAmount: string; onMinAmount: (value: string) => void;
   maxAmount: string; onMaxAmount: (value: string) => void;
 }) {
@@ -3297,6 +3458,12 @@ function FilterBar({
       </div>
       <select value={type} onChange={e => onType(e.target.value as "all" | "مدفوع" | "مستلم")} className="rounded-lg border bg-white px-3 py-2 text-xs outline-none">
         <option value="all">كل الأنواع</option><option value="مدفوع">مدفوع</option><option value="مستلم">مستلم</option>
+      </select>
+      <select value={accountChannel} onChange={e => onAccountChannel(e.target.value as AccountChannelFilter)} aria-label="تصفية حسب نوع الحساب" className="rounded-lg border bg-white px-3 py-2 text-xs outline-none">
+        <option value="all">كل الحسابات</option>
+        <option value="palestine-bank">بنك فلسطين</option>
+        <option value="palpay">بال بي</option>
+        <option value="jawwal-pay">جوال بي</option>
       </select>
       <details className="relative">
         <summary className="cursor-pointer list-none rounded-lg border bg-white px-3 py-2 text-xs">{minAmount || maxAmount ? "نطاق المبلغ · مفعّل" : "نطاق المبلغ"}</summary>
@@ -3310,9 +3477,38 @@ function FilterBar({
 }
 
 // ─── لوحة السحب والاستبدال (تظهر جمب الجدول وتزيحه) ──────────────────────────
+type MatchDrawerPosition = { x: number; y: number }
+
+function readMatchDrawerPosition(storageKey: string): MatchDrawerPosition {
+  try {
+    const stored = window.localStorage.getItem(storageKey)
+    if (!stored) return { x: 0, y: 0 }
+    const parsed: unknown = JSON.parse(stored)
+    if (typeof parsed !== "object" || parsed === null || !("x" in parsed) || !("y" in parsed) ||
+      typeof parsed.x !== "number" || !Number.isFinite(parsed.x) ||
+      typeof parsed.y !== "number" || !Number.isFinite(parsed.y)) {
+      console.warn("موضع لوحة المطابقة المحفوظ غير صالح؛ سيتم استخدام الموضع الافتراضي.")
+      return { x: 0, y: 0 }
+    }
+    return { x: parsed.x, y: parsed.y }
+  } catch (error) {
+    console.error("تعذر تحميل موضع لوحة المطابقة المحفوظ:", error)
+    return { x: 0, y: 0 }
+  }
+}
+
+function writeMatchDrawerPosition(storageKey: string, position: MatchDrawerPosition) {
+  try {
+    window.localStorage.setItem(storageKey, JSON.stringify(position))
+  } catch (error) {
+    console.error("تعذر حفظ موضع لوحة المطابقة:", error)
+  }
+}
+
 function MatchDrawer({
   mode, cashier, oldBank, nameSearch, amountFrom, amountTo, banks, cashiers, draggedItemId,
-  onNameSearch, onAmountFrom, onAmountTo, onDragStart, onDragEnd, onReplaceBank, onReplaceCashier, onClose
+  onNameSearch, onAmountFrom, onAmountTo, onDragStart, onDragEnd, onReplaceBank, onReplaceCashier, onClose,
+  positionStorageKey,
 }: {
   mode: "bank" | "cashier"; cashier: CashierRow; oldBank: BankRow;
   nameSearch: string; amountFrom: string; amountTo: string;
@@ -3320,37 +3516,71 @@ function MatchDrawer({
   onNameSearch: (v:string)=>void; onAmountFrom: (v:string)=>void; onAmountTo: (v:string)=>void;
   onDragStart: (id:number)=>void; onDragEnd: ()=>void;
   onReplaceBank: (b:BankRow)=>void; onReplaceCashier: (c:CashierRow)=>void; onClose: ()=>void;
+  positionStorageKey: string;
 }) {
   const [position, setPosition] = useState({ x: 0, y: 0 });
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const positionRef = useRef<MatchDrawerPosition>(position);
   const dragState = useRef<{ startX: number; startY: number; originX: number; originY: number } | null>(null);
-  const handleDragMove = (event: PointerEvent) => {
+  const clampPosition = useCallback((candidate: MatchDrawerPosition): MatchDrawerPosition => {
+    const width = drawerRef.current?.offsetWidth ?? Math.min(550, Math.max(0, window.innerWidth - 16));
+    const height = drawerRef.current?.offsetHeight ?? Math.min(window.innerHeight * 0.7, Math.max(0, window.innerHeight - 32));
+    const baseLeft = window.innerWidth - 16 - width;
+    const baseTop = window.innerHeight * 0.15;
+    const minX = 8 - baseLeft;
+    const minY = 8 - baseTop;
+    const maxY = Math.max(minY, window.innerHeight - height - 8 - baseTop);
+    return {
+      x: Math.min(8, Math.max(minX, candidate.x)),
+      y: Math.min(maxY, Math.max(minY, candidate.y)),
+    };
+  }, []);
+  useEffect(() => {
+    const next = clampPosition(readMatchDrawerPosition(positionStorageKey));
+    positionRef.current = next;
+    setPosition(next);
+  }, [clampPosition, positionStorageKey]);
+  useEffect(() => {
+    const handleResize = () => {
+      const next = clampPosition(positionRef.current);
+      positionRef.current = next;
+      setPosition(next);
+      writeMatchDrawerPosition(positionStorageKey, next);
+    };
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
+  }, [clampPosition, positionStorageKey]);
+  const handleDragMove = (event: React.PointerEvent<HTMLDivElement>) => {
     const current = dragState.current;
     if (!current) return;
-    setPosition({
+    const next = clampPosition({
       x: current.originX + event.clientX - current.startX,
       y: current.originY + event.clientY - current.startY
     });
+    positionRef.current = next;
+    setPosition(next);
   };
   const stopDragging = () => {
+    if (dragState.current) writeMatchDrawerPosition(positionStorageKey, positionRef.current);
     dragState.current = null;
-    window.removeEventListener("pointermove", handleDragMove);
-    window.removeEventListener("pointerup", stopDragging);
   };
   const startDragging = (event: React.PointerEvent<HTMLDivElement>) => {
     if ((event.target as HTMLElement).closest("button, input, select")) return;
     event.currentTarget.setPointerCapture(event.pointerId);
-    dragState.current = { startX: event.clientX, startY: event.clientY, originX: position.x, originY: position.y };
-    window.addEventListener("pointermove", handleDragMove);
-    window.addEventListener("pointerup", stopDragging);
+    dragState.current = { startX: event.clientX, startY: event.clientY, originX: positionRef.current.x, originY: positionRef.current.y };
   };
   return (
     <div
+      ref={drawerRef}
       className="fixed z-50 w-[550px] max-w-[95vw] h-[70vh] max-h-[calc(100vh-2rem)] bg-white border border-border rounded-xl shadow-2xl flex flex-col overflow-hidden isolate"
       style={{ top: "15vh", right: "1rem", transform: `translate(${position.x}px, ${position.y}px)` }}
       dir="rtl"
     >
       <div
         onPointerDown={startDragging}
+        onPointerMove={handleDragMove}
+        onPointerUp={stopDragging}
+        onPointerCancel={stopDragging}
         className={`flex cursor-move items-center justify-between gap-3 px-4 py-3.5 text-white shrink-0 select-none ${mode === "bank" ? "bg-gradient-to-l from-blue-600 to-indigo-600" : "bg-gradient-to-l from-emerald-600 to-teal-600"}`}
       >
         <div className="min-w-0 flex items-center gap-2.5">
@@ -3459,10 +3689,64 @@ function MatchDrawer({
 }
 
 // ─── Main App ─────────────────────────────────────────────────────────────────
+type ReportVisaInvoice = {
+  id: string;
+  number: string;
+  date: string;
+  customer: string;
+  card: string;
+  amount: number;
+};
+type ReportVisaSony = {
+  id: string;
+  date: string;
+  amount: number;
+  authorization: string;
+  card: string;
+  customer: string;
+};
+type ReportVisaAuthorization = {
+  id: string;
+  date: string;
+  authorization: string;
+  card: string;
+  amount: number;
+  bankReference: string;
+  source?: "bank" | "merchant_commission";
+};
+type ReportVisaLink = {
+  id: string;
+  invoiceId: string;
+  invoiceIds?: string[];
+  sonyId: string;
+  authorizationId?: string;
+  confirmedDate?: string;
+};
+type ReportVisaData = {
+  invoices: ReportVisaInvoice[];
+  sony: ReportVisaSony[];
+  authorizations: ReportVisaAuthorization[];
+  links: ReportVisaLink[];
+  pendingMatches: Array<unknown>;
+};
+type MissingInvoiceResolution = {
+  action: "deduct" | "delete" | "edit" | "received";
+  amount: number;
+  date: string;
+  accountType: string;
+  bankKey?: string;
+  bankDate?: string;
+  bankRef?: string;
+  bankDescription?: string;
+};
 function ReportPage({
   bank,
   cashier,
   results,
+  username = "",
+  crossChannelTransfers = [],
+  confirmedAccountDiffs = [],
+  onToggleCrossChannelTransfer,
   stageAInvoices = [],
   stageADatabaseSummary = { databaseInvoiceCount: 0, databaseInvoiceTotal: 0, databaseCashTotal: 0, databaseDebtTotal: 0, databaseCardTotal: 0 },
   bankSplits,
@@ -3475,6 +3759,10 @@ function ReportPage({
   bank: BankRow[];
   cashier: CashierRow[];
   results: MatchResult[] | null;
+  username?: string;
+  crossChannelTransfers?: CrossChannelTransfer[];
+  confirmedAccountDiffs?: Array<{ cashier: CashierRow; bank: BankRow; savedMatch: SavedMatch }>;
+  onToggleCrossChannelTransfer?: (cashier: CashierRow, bank: BankRow) => void | Promise<void>;
   stageAInvoices?: StageAResult[];
   stageADatabaseSummary?: StageASummary;
   bankSplits: BankSplit[];
@@ -3488,6 +3776,138 @@ function ReportPage({
   const [matchedPageSize, setMatchedPageSize] = useState(10);
   const [stageAInvoicePage, setStageAInvoicePage] = useState(1);
   const [stageAInvoicePageSize, setStageAInvoicePageSize] = useState(10);
+  const [reportDateFrom, setReportDateFrom] = useState("");
+  const [reportDateTo, setReportDateTo] = useState("");
+  const [reportDetailTab, setReportDetailTab] = useState<"missingTransfers" | "extraTransfers" | "crossChannel" | "debit" | "credit" | "comparison" | "alerts" | "visa" | "mahmoudWallet" | "excluded">("missingTransfers");
+  const [debitDifferenceDetail, setDebitDifferenceDetail] = useState<string | null>(null);
+  const [debitDifferenceView, setDebitDifferenceView] = useState<"before" | "after">("before");
+  const [processedIssueKeys, setProcessedIssueKeys] = useState<Set<string>>(new Set());
+  const [enabledInternalTransferKeys, setEnabledInternalTransferKeys] = useState<Set<string>>(new Set());
+  const [invoiceResolutions, setInvoiceResolutions] = useState<Record<string, MissingInvoiceResolution>>({});
+  const [mahmoudWalletTransferAmounts, setMahmoudWalletTransferAmounts] = useState<Record<string, number>>({});
+  const [mahmoudWalletTransferEditorOpen, setMahmoudWalletTransferEditorOpen] = useState(false);
+  const [mahmoudWalletTransferDraft, setMahmoudWalletTransferDraft] = useState("");
+  const [mahmoudWalletTransferError, setMahmoudWalletTransferError] = useState("");
+  const [activeInvoiceForAction, setActiveInvoiceForAction] = useState<CashierRow | null>(null);
+  const [invoiceActionMode, setInvoiceActionMode] = useState<MissingInvoiceResolution["action"] | null>(null);
+  const [invoiceActionDraft, setInvoiceActionDraft] = useState({ amount: "", date: "", accountType: "" });
+  const [selectedReceiptBankKey, setSelectedReceiptBankKey] = useState("");
+  const [invoiceActionError, setInvoiceActionError] = useState("");
+  const reportProcessedStorageKey = "taswiyah_report_processed_issues";
+  const reportExcludedTransfersStorageKey = "taswiyah_report_excluded_transfers";
+  const normalizedReportUsername = String(username ?? "").normalize("NFKC").trim().toLocaleLowerCase("en-US");
+  const invoiceResolutionStorageKey = `taswiyah_report_invoice_resolutions:${normalizedReportUsername}`;
+  const mahmoudWalletTransferStorageKey = `taswiyah_report_mahmoud_wallet_transfers:${normalizedReportUsername}`;
+  const mahmoudWalletTransferPeriodKey = JSON.stringify([reportDateFrom || "all", reportDateTo || "all"]);
+  const mahmoudWalletConfirmedTotal = mahmoudWalletTransferAmounts[mahmoudWalletTransferPeriodKey] ?? 0;
+  const [reportVisaData, setReportVisaData] = useState<ReportVisaData>({
+    invoices: [],
+    sony: [],
+    authorizations: [],
+    links: [],
+    pendingMatches: [],
+  });
+  const [pendingMerchantAuthorizations, setPendingMerchantAuthorizations] = useState<ReportVisaAuthorization[]>([]);
+  useEffect(() => {
+    let active = true;
+    setInvoiceResolutions({});
+    void (async () => {
+      try {
+        const stored = centralStorageEnabled
+          ? await centralStorageGet<Record<string, MissingInvoiceResolution>>(invoiceResolutionStorageKey)
+          : JSON.parse(localStorage.getItem(invoiceResolutionStorageKey) || "{}") as Record<string, MissingInvoiceResolution>;
+        if (active && stored && typeof stored === "object" && !Array.isArray(stored)) {
+          setInvoiceResolutions(stored);
+        }
+      } catch (error) {
+        console.error("تعذر تحميل إجراءات معالجة الفواتير:", error);
+      }
+    })();
+    return () => { active = false; };
+  }, [invoiceResolutionStorageKey]);
+  useEffect(() => {
+    let active = true;
+    setMahmoudWalletTransferAmounts({});
+    void (async () => {
+      try {
+        const stored = centralStorageEnabled
+          ? await centralStorageGet<Record<string, number>>(mahmoudWalletTransferStorageKey)
+          : JSON.parse(localStorage.getItem(mahmoudWalletTransferStorageKey) || "{}") as Record<string, number>;
+        if (!active || !stored || typeof stored !== "object" || Array.isArray(stored)) return;
+        const validAmounts = Object.fromEntries(Object.entries(stored)
+          .filter(([, amount]) => Number.isFinite(Number(amount)) && Number(amount) >= 0)
+          .map(([period, amount]) => [period, roundReportAmount(Number(amount))]));
+        setMahmoudWalletTransferAmounts(validAmounts);
+      } catch (error) {
+        console.error("تعذر تحميل إجمالي حوالات محفظة محمود:", error);
+      }
+    })();
+    return () => { active = false; };
+  }, [mahmoudWalletTransferStorageKey]);
+  useEffect(() => {
+    if (!mahmoudWalletTransferEditorOpen) return;
+    setMahmoudWalletTransferDraft(
+      mahmoudWalletTransferAmounts[mahmoudWalletTransferPeriodKey]?.toString() ?? ""
+    );
+    setMahmoudWalletTransferError("");
+  }, [mahmoudWalletTransferEditorOpen, mahmoudWalletTransferPeriodKey, mahmoudWalletTransferAmounts]);
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const stored = centralStorageEnabled
+          ? await centralStorageGet<string[]>(reportProcessedStorageKey)
+          : JSON.parse(localStorage.getItem(reportProcessedStorageKey) || "[]");
+        if (active && Array.isArray(stored)) setProcessedIssueKeys(new Set(stored));
+      } catch (error) {
+        console.error("تعذر تحميل حالات معالجة تقرير الفروقات:", error);
+      }
+    })();
+    return () => { active = false; };
+  }, []);
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const stored = centralStorageEnabled
+          ? await centralStorageGet<string[]>(reportExcludedTransfersStorageKey)
+          : JSON.parse(localStorage.getItem(reportExcludedTransfersStorageKey) || "[]");
+        if (active && Array.isArray(stored)) setEnabledInternalTransferKeys(new Set(stored));
+      } catch (error) {
+        console.error("تعذر تحميل استبعادات الحوالات في تقرير التسوية:", error);
+      }
+    })();
+    return () => { active = false; };
+  }, []);
+  useEffect(() => {
+    let active = true;
+    const normalizedUsername = username.normalize("NFKC").trim().toLocaleLowerCase("en-US");
+    const visaStorageKey = `visa_reconciliation:${normalizedUsername}`;
+    void (async () => {
+      try {
+        const [storedVisa, storedMerchant] = await Promise.all([
+          centralStorageEnabled
+            ? centralStorageGet<ReportVisaData>(visaStorageKey)
+            : JSON.parse(localStorage.getItem(visaStorageKey) || "null") as ReportVisaData | null,
+          centralStorageEnabled
+            ? centralStorageGet<ReportVisaAuthorization[]>("visa_reconciliation_pending_merchant_authorizations")
+            : JSON.parse(localStorage.getItem("visa_reconciliation_pending_merchant_authorizations") || "[]") as ReportVisaAuthorization[],
+        ]);
+        if (!active) return;
+        if (storedVisa) setReportVisaData({
+          invoices: Array.isArray(storedVisa.invoices) ? storedVisa.invoices : [],
+          sony: Array.isArray(storedVisa.sony) ? storedVisa.sony : [],
+          authorizations: Array.isArray(storedVisa.authorizations) ? storedVisa.authorizations : [],
+          links: Array.isArray(storedVisa.links) ? storedVisa.links : [],
+          pendingMatches: Array.isArray(storedVisa.pendingMatches) ? storedVisa.pendingMatches : [],
+        });
+        if (Array.isArray(storedMerchant)) setPendingMerchantAuthorizations(storedMerchant);
+      } catch (error) {
+        console.error("تعذر تحميل بيانات الفيزا في تقرير التسوية:", error);
+      }
+    })();
+    return () => { active = false; };
+  }, [username]);
   const netTotal = (rows: Array<BankRow | CashierRow>) => rows.reduce((sum, row) => sum + row.debit - row.credit, 0);
   const bankTotal = netTotal(bank);
   const cashierTotal = netTotal(cashier);
@@ -3597,6 +4017,822 @@ function ReportPage({
     { label: "فواتير A غير مطابقة مع قاعدة البيانات", value: stageAInvoices.filter(invoice => !invoice.matched).length, amount: stageAInvoices.filter(invoice => !invoice.matched).reduce((sum, invoice) => sum + invoice.amount, 0), color: "#dc2626" },
   ];
   const maxAmount = Math.max(...categories.map(category => category.amount), 1);
+  const reportDateKey = (value: unknown) => {
+    const text = String(value ?? "").trim();
+    const iso = text.match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})/);
+    if (iso) return `${iso[1]}-${iso[2].padStart(2, "0")}-${iso[3].padStart(2, "0")}`;
+    const dmy = text.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})/);
+    if (dmy) return `${dmy[3]}-${dmy[2].padStart(2, "0")}-${dmy[1].padStart(2, "0")}`;
+    return "";
+  };
+  const inReportDateRange = (value: unknown) => {
+    let dateCandidates: unknown[] = [value];
+    if (value && typeof value === "object") {
+      const row = value as { date?: unknown; orig?: Record<string, unknown> };
+      dateCandidates = [row.date];
+      if (row.orig) {
+        dateCandidates.push(...Object.entries(row.orig)
+          .filter(([key]) => /التاريخ\s*الفعلي|actual\s*date|effective\s*date/i.test(key))
+          .map(([, candidate]) => candidate));
+      }
+    }
+    const dateKey = dateCandidates
+      .map(reportDateKey)
+      .find(Boolean);
+    if (!dateKey) return true;
+    return (!reportDateFrom || dateKey >= reportDateFrom) && (!reportDateTo || dateKey <= reportDateTo);
+  };
+  const applyInvoiceResolution = (row: CashierRow): CashierRow => {
+    const resolution = invoiceResolutions[transactionKey(row)];
+    if (resolution?.action !== "edit") return row;
+    const amount = Math.max(0, roundReportAmount(resolution.amount));
+    const sideTotal = Math.abs(row.debit) + Math.abs(row.credit);
+    const debitShare = sideTotal > 0 ? Math.abs(row.debit) / sideTotal : 1;
+    return {
+      ...row,
+      amount,
+      matchAmount: amount,
+      date: resolution.date,
+      accountType: resolution.accountType,
+      debit: amount * debitShare,
+      credit: amount * (1 - debitShare),
+    };
+  };
+  const reportResultsWithInvoiceEdits = reportResults.map(row =>
+    row.type === "unmatchedCashier"
+      ? { ...row, cashier: applyInvoiceResolution(row.cashier) }
+      : row
+  );
+  const filteredBankRows = bank.filter(row => inReportDateRange(row));
+  const filteredCashierRows = cashier.map(applyInvoiceResolution).filter(row => inReportDateRange(row));
+  const filteredResults: MatchResult[] = reportResultsWithInvoiceEdits.flatMap((row): MatchResult[] => {
+    if (row.type === "saved" || row.type === "pending") {
+      const cashierInRange = inReportDateRange(row.cashier);
+      const bankInRange = inReportDateRange(row.bank);
+      if (cashierInRange && bankInRange) return [row];
+      if (cashierInRange) {
+        return [{ type: "unmatchedCashier", cashier: row.cashier, reason: "الطرف المقابل خارج الفترة المحددة" }];
+      }
+      if (bankInRange) {
+        return [{ type: "unmatchedBank", bank: row.bank, reason: "الطرف المقابل خارج الفترة المحددة" }];
+      }
+      return [];
+    }
+    if ("cashier" in row && !inReportDateRange(row.cashier)) return [];
+    if ("bank" in row && !inReportDateRange(row.bank)) return [];
+    return [row];
+  });
+  const reportMahmoudWalletInvoices = filteredResults
+    .filter((row): row is Extract<MatchResult, { type: "mahmoudWallet" }> => row.type === "mahmoudWallet")
+    .map(row => row.cashier);
+  const mahmoudWalletInvoiceKeys = new Set(reportMahmoudWalletInvoices.map(transactionKey));
+  const filteredMahmoudWalletInvoices = filteredCashierRows.filter(row =>
+    mahmoudWalletInvoiceKeys.has(transactionKey(row))
+  );
+  const mahmoudWalletInvoiceTotal = filteredMahmoudWalletInvoices.reduce((sum, row) => sum + row.matchAmount, 0);
+  const mahmoudWalletInvoiceDebit = filteredMahmoudWalletInvoices.reduce((sum, row) => sum + Math.abs(row.debit), 0);
+  const mahmoudWalletInvoiceCredit = filteredMahmoudWalletInvoices.reduce((sum, row) => sum + Math.abs(row.credit), 0);
+  const mahmoudWalletDifference = mahmoudWalletInvoiceTotal - mahmoudWalletConfirmedTotal;
+  const filteredStageAInvoices = stageAInvoices.filter(invoice => inReportDateRange(invoice.invoiceDate));
+  const reportVisaInvoices = reportVisaData.invoices.filter(invoice => inReportDateRange(invoice.date));
+  const reportVisaSony = reportVisaData.sony.filter(row => inReportDateRange(row.date));
+  const reportVisaAuthorizations = reportVisaData.authorizations.filter(row => inReportDateRange(row.date));
+  const visaLinkInvoiceIds = new Set(reportVisaData.links.flatMap(link =>
+    link.invoiceIds?.length ? link.invoiceIds : [link.invoiceId]
+  ));
+  const reportVisaConfirmedInvoices = reportVisaInvoices.filter(invoice =>
+    visaLinkInvoiceIds.has(invoice.id) &&
+    reportVisaData.links.some(link =>
+      (link.invoiceIds?.length ? link.invoiceIds : [link.invoiceId]).includes(invoice.id) &&
+      !!link.confirmedDate
+    )
+  );
+  const reportVisaPendingInvoices = reportVisaInvoices.filter(invoice => !visaLinkInvoiceIds.has(invoice.id));
+  const reportVisaInvoiceTotal = reportVisaInvoices.reduce((sum, invoice) => sum + invoice.amount, 0);
+  const reportVisaConfirmedTotal = reportVisaConfirmedInvoices.reduce((sum, invoice) => sum + invoice.amount, 0);
+  const reportVisaSonyTotal = reportVisaSony.reduce((sum, row) => sum + row.amount, 0);
+  const reportVisaAuthorizationTotal = reportVisaAuthorizations.reduce((sum, row) => sum + row.amount, 0);
+  const reportPendingMerchantTotal = pendingMerchantAuthorizations
+    .filter(row => inReportDateRange(row.date))
+    .reduce((sum, row) => sum + row.amount, 0);
+  const issueKey = (kind: "missing" | "extra" | "alert", id: number | string) => `${kind}:${id}`;
+  const invoiceResolutionFor = (row: CashierRow) => invoiceResolutions[transactionKey(row)];
+  const invoiceResolutionReducesTotal = (row: CashierRow) => {
+    const action = invoiceResolutionFor(row)?.action;
+    if (action) return action === "deduct" || action === "delete" || action === "received";
+    return processedIssueKeys.has(issueKey("missing", row.id));
+  };
+  const invoiceResolutionStatus = (row: CashierRow) => {
+    const resolution = invoiceResolutionFor(row);
+    if (resolution?.action === "deduct") return `خصم ${fmtNum(resolution.amount)} ₪ من الفواتير`;
+    if (resolution?.action === "delete") return "محذوفة من الإجماليات — محفوظة للتدقيق";
+    if (resolution?.action === "edit") return `معدلة: ${fmtNum(resolution.amount)} ₪ · ${resolution.date} · ${resolution.accountType}`;
+    if (resolution?.action === "received") return `تم ربطها بحوالة ${resolution.bankDate || "موجودة"} · المرجع ${resolution.bankRef || "—"} · لا تحتسب مرتين`;
+    if (processedIssueKeys.has(issueKey("missing", row.id))) return "خصم من الإجماليات (معالجة سابقة)";
+    return "بانتظار اختيار الإجراء";
+  };
+  const linkedReceiptBankKeys = new Set(Object.values(invoiceResolutions)
+    .filter(resolution => resolution.action === "received" && !!resolution.bankKey)
+    .map(resolution => resolution.bankKey!));
+  const alreadyMatchedBankKeys = new Set([
+    ...reportResults.filter(row => row.type === "saved").map(row => transactionKey(row.bank)),
+    ...confirmedAccountDiffs.map(row => transactionKey(row.bank)),
+  ]);
+  const activeInvoiceAmount = activeInvoiceForAction
+    ? invoiceResolutionFor(activeInvoiceForAction)?.action === "edit"
+      ? invoiceResolutionFor(activeInvoiceForAction)!.amount
+      : activeInvoiceForAction.matchAmount
+    : 0;
+  const receiptCandidates = activeInvoiceForAction
+    ? uniqueTransactionRows(sourceBankRows)
+      .filter(row => row.type === "مستلم")
+      .filter(row => Math.abs(roundReportAmount(row.rawAmount - activeInvoiceAmount)) <= 0.01)
+      .filter(row => !isMerchantPurchaseDescription(row.description) && !isExcludedInternalTransferDescription(row.description))
+      .filter(row => !alreadyMatchedBankKeys.has(transactionKey(row)))
+      .filter(row =>
+        !linkedReceiptBankKeys.has(transactionKey(row)) ||
+        transactionKey(row) === invoiceResolutionFor(activeInvoiceForAction)?.bankKey
+      )
+      .sort((a, b) => (reportDateKey(b.date) || "").localeCompare(reportDateKey(a.date) || ""))
+    : [];
+  const persistInvoiceResolution = async (
+    row: CashierRow,
+    resolution: MissingInvoiceResolution | null,
+  ) => {
+    const cashierKey = transactionKey(row);
+    const next = { ...invoiceResolutions };
+    if (resolution) next[cashierKey] = resolution;
+    else delete next[cashierKey];
+    try {
+      if (centralStorageEnabled) await centralStorageSet(invoiceResolutionStorageKey, next);
+      else localStorage.setItem(invoiceResolutionStorageKey, JSON.stringify(next));
+      setInvoiceResolutions(next);
+      setActiveInvoiceForAction(null);
+      setInvoiceActionMode(null);
+      setInvoiceActionError("");
+    } catch (error) {
+      console.error("تعذر حفظ إجراء معالجة الفاتورة:", error);
+      setInvoiceActionError("تعذر حفظ الإجراء. لم يتم تطبيقه؛ تحقق من الاتصال ثم أعد المحاولة.");
+    }
+  };
+  const openInvoiceAction = (row: CashierRow) => {
+    const existing = invoiceResolutionFor(row);
+    const resolved = applyInvoiceResolution(row);
+    setActiveInvoiceForAction(row);
+    setInvoiceActionMode(null);
+    setInvoiceActionDraft({
+      amount: String(resolved.matchAmount),
+      date: reportDateKey(resolved.date),
+      accountType: resolved.accountType || "",
+    });
+    setSelectedReceiptBankKey(existing?.action === "received" ? existing.bankKey || "" : "");
+    setInvoiceActionError("");
+  };
+  const confirmInvoiceAction = async () => {
+    if (!activeInvoiceForAction || !invoiceActionMode) return;
+    const row = applyInvoiceResolution(activeInvoiceForAction);
+    const base = {
+      amount: row.matchAmount,
+      date: row.date,
+      accountType: row.accountType,
+    };
+    if (invoiceActionMode === "edit") {
+      const amount = Number(invoiceActionDraft.amount);
+      if (!Number.isFinite(amount) || amount <= 0 || !invoiceActionDraft.date || !invoiceActionDraft.accountType.trim()) {
+        setInvoiceActionError("أدخل مبلغًا صحيحًا وتاريخًا وقناة قبل حفظ التعديل.");
+        return;
+      }
+      await persistInvoiceResolution(row, {
+        action: "edit",
+        amount: roundReportAmount(amount),
+        date: invoiceActionDraft.date,
+        accountType: invoiceActionDraft.accountType.trim(),
+      });
+      return;
+    }
+    if (invoiceActionMode === "received") {
+      const bankRow = receiptCandidates.find(candidate => transactionKey(candidate) === selectedReceiptBankKey);
+      if (!bankRow) {
+        setInvoiceActionError("اختر حركة واردة موجودة في كشف البنك لربطها بهذه الفاتورة.");
+        return;
+      }
+      await persistInvoiceResolution(row, {
+        ...base,
+        action: "received",
+        bankKey: transactionKey(bankRow),
+        bankDate: bankRow.date,
+        bankRef: bankRow.ref,
+        bankDescription: bankRow.description,
+      });
+      return;
+    }
+    await persistInvoiceResolution(row, {
+      ...base,
+      action: invoiceActionMode,
+    });
+  };
+  const toggleProcessedIssue = async (key: string) => {
+    const next = new Set(processedIssueKeys);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    if (key.startsWith("missing:")) {
+      const cashierId = key.slice("missing:".length);
+      const cashierRow = dashboardMissingTransfers.find(row => String(row.cashier.id) === cashierId);
+      if (cashierRow) {
+        const matchingBank = dashboardExtraTransfers.find(row =>
+          Math.abs(row.bank.rawAmount - cashierRow.cashier.matchAmount) <= 0.01
+        );
+        if (matchingBank) {
+          const extraKey = issueKey("extra", matchingBank.bank.id);
+          if (next.has(key)) next.add(extraKey);
+          else next.delete(extraKey);
+        }
+      }
+    } else if (key.startsWith("extra:")) {
+      const bankId = key.slice("extra:".length);
+      const bankRow = dashboardExtraTransfers.find(row => String(row.bank.id) === bankId);
+      if (bankRow) {
+        const matchingCashier = dashboardMissingTransfers.find(row =>
+          Math.abs(row.cashier.matchAmount - bankRow.bank.rawAmount) <= 0.01
+        );
+        if (matchingCashier) {
+          const missingKey = issueKey("missing", matchingCashier.cashier.id);
+          if (next.has(key)) next.add(missingKey);
+          else next.delete(missingKey);
+        }
+      }
+    }
+    setProcessedIssueKeys(next);
+    const values = Array.from(next);
+    try {
+      if (centralStorageEnabled) await centralStorageSet(reportProcessedStorageKey, values);
+      else localStorage.setItem(reportProcessedStorageKey, JSON.stringify(values));
+    } catch (error) {
+      console.error("تعذر حفظ حالة معالجة تقرير الفروقات:", error);
+    }
+  };
+  const toggleInternalTransferEnabled = async (key: string) => {
+    const next = new Set(enabledInternalTransferKeys);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    setEnabledInternalTransferKeys(next);
+    try {
+      const values = Array.from(next);
+      if (centralStorageEnabled) await centralStorageSet(reportExcludedTransfersStorageKey, values);
+      else localStorage.setItem(reportExcludedTransfersStorageKey, JSON.stringify(values));
+    } catch (error) {
+      console.error("تعذر حفظ تفعيل حركات التحويل الداخلية:", error);
+    }
+  };
+  const saveMahmoudWalletTransferTotal = async () => {
+    const amountText = mahmoudWalletTransferDraft.trim();
+    const amount = Number(amountText);
+    if (!amountText || !Number.isFinite(amount) || amount < 0) {
+      setMahmoudWalletTransferError("أدخل مبلغاً صحيحاً لا يقل عن صفر.");
+      return;
+    }
+    const next = {
+      ...mahmoudWalletTransferAmounts,
+      [mahmoudWalletTransferPeriodKey]: roundReportAmount(amount),
+    };
+    try {
+      if (centralStorageEnabled) {
+        await centralStorageSet(mahmoudWalletTransferStorageKey, next);
+      } else {
+        localStorage.setItem(mahmoudWalletTransferStorageKey, JSON.stringify(next));
+      }
+      setMahmoudWalletTransferAmounts(next);
+      setMahmoudWalletTransferError("");
+      setMahmoudWalletTransferEditorOpen(false);
+    } catch (error) {
+      console.error("تعذر حفظ إجمالي حوالات محفظة محمود:", error);
+      setMahmoudWalletTransferError("تعذر حفظ الإجمالي. تحقق من التخزين ثم أعد المحاولة.");
+    }
+  };
+  const dashboardMissingTransfersRaw = filteredResults
+    .filter(row => row.type === "unmatchedCashier")
+    .map(row => row as Extract<MatchResult, { type: "unmatchedCashier" }>);
+  const dashboardExtraTransfersRaw = filteredResults
+    .filter(row => row.type === "unmatchedBank")
+    .filter(row => !linkedReceiptBankKeys.has(transactionKey(row.bank)))
+    .map(row => row as Extract<MatchResult, { type: "unmatchedBank" }>);
+  const usedCrossCashierIds = new Set<string>();
+  const usedCrossBankIds = new Set<string>();
+  const crossChannelPairsFromUnmatched = dashboardMissingTransfersRaw
+    .filter(row => !invoiceResolutionFor(row.cashier))
+    .flatMap(missingRow => {
+    const cashier = missingRow.cashier;
+    const cashierId = `${cashier._fileSessionId ?? 0}:${cashier.id}`;
+    if (usedCrossCashierIds.has(cashierId)) return [];
+
+    const candidates = dashboardExtraTransfersRaw
+      .filter(extraRow => {
+        const bank = extraRow.bank;
+        const bankId = `${bank._fileSessionId ?? 0}:${bank.id}`;
+        if (usedCrossBankIds.has(bankId)) return false;
+        const amountMatches = Math.abs(roundReportAmount(bank.rawAmount - cashier.matchAmount)) <= 0.01;
+        return amountMatches && accountChannelsDiffer(bank.accountType, cashier.accountType);
+      })
+      .sort((a, b) => {
+        const aExactDate = a.bank.date && cashier.date && a.bank.date === cashier.date ? 0 : 1;
+        const bExactDate = b.bank.date && cashier.date && b.bank.date === cashier.date ? 0 : 1;
+        return aExactDate - bExactDate || b.bank.rawAmount - a.bank.rawAmount;
+      });
+
+    const extraRow = candidates[0];
+    if (!extraRow) return [];
+    usedCrossCashierIds.add(cashierId);
+    usedCrossBankIds.add(`${extraRow.bank._fileSessionId ?? 0}:${extraRow.bank.id}`);
+
+    return [{
+      missing: missingRow,
+      extra: extraRow,
+    }];
+  });
+  const crossChannelPairsFromSaved = confirmedAccountDiffs
+    .filter(row => inReportDateRange(row.cashier))
+    .filter(row => accountChannelsDiffer(row.bank.accountType, row.cashier.accountType))
+    .map(row => {
+      return {
+        missing: { cashier: row.cashier, type: "unmatchedCashier" as const, reason: "اختلاف في الاسم" as const },
+        extra: { bank: row.bank, type: "unmatchedBank" as const, reason: "اختلاف في الاسم" as const },
+        processed: crossChannelTransfers.some(item =>
+          item.cashierKey === transactionKey(row.cashier) &&
+          item.bankKey === transactionKey(row.bank)
+        ),
+      };
+    });
+  const unmatchedPairsWithProcessing = crossChannelPairsFromUnmatched.map(pair => ({
+    ...pair,
+    processed: crossChannelTransfers.some(item =>
+      item.cashierKey === transactionKey(pair.missing.cashier) &&
+      item.bankKey === transactionKey(pair.extra.bank)
+    ),
+  }));
+  const crossChannelPairs = [
+    ...crossChannelPairsFromSaved,
+    ...unmatchedPairsWithProcessing,
+  ].filter((pair, index, pairs) => {
+    const pairKey = `${transactionKey(pair.missing.cashier)}|${transactionKey(pair.extra.bank)}`;
+    return pairs.findIndex(other =>
+      `${transactionKey(other.missing.cashier)}|${transactionKey(other.extra.bank)}` === pairKey
+    ) === index;
+  });
+  const processedCrossChannelTransfers = crossChannelPairs
+    .filter(pair => pair.processed);
+  const crossMissingIds = new Set(crossChannelPairs.map(pair =>
+    `${pair.missing.cashier._fileSessionId ?? 0}:${pair.missing.cashier.id}`
+  ));
+  const crossBankIds = new Set(crossChannelPairs.map(pair =>
+    `${pair.extra.bank._fileSessionId ?? 0}:${pair.extra.bank.id}`
+  ));
+  const dashboardMissingTransfers = dashboardMissingTransfersRaw.filter(row =>
+    !crossMissingIds.has(`${row.cashier._fileSessionId ?? 0}:${row.cashier.id}`)
+  );
+  const dashboardExtraTransfers = dashboardExtraTransfersRaw.filter(row =>
+    !crossBankIds.has(`${row.bank._fileSessionId ?? 0}:${row.bank.id}`)
+  );
+  const processedCrossMissingIds = new Set(processedCrossChannelTransfers.map(pair =>
+    `${pair.missing.cashier._fileSessionId ?? 0}:${pair.missing.cashier.id}`
+  ));
+  const dashboardAlertIssues = financialIssueRows(filteredResults).filter(row => row.hasAmountDifference);
+  const alertIssueKey = (row: (typeof dashboardAlertIssues)[number]) =>
+    issueKey("alert", `${transactionKey(row.cashier)}:${transactionKey(row.bank)}`);
+  const resolvedAlertInvoiceDifference = dashboardAlertIssues
+    .filter(row => processedIssueKeys.has(alertIssueKey(row)))
+    .reduce((sum, row) => sum + row.cashier.matchAmount - row.bank.rawAmount, 0);
+  const resolvedAlertDebitDifference = dashboardAlertIssues
+    .filter(row => processedIssueKeys.has(alertIssueKey(row)))
+    .reduce((sum, row) => sum + Math.abs(row.cashier.debit) - Math.abs(row.bank.debit), 0);
+  const resolvedAlertCreditDifference = dashboardAlertIssues
+    .filter(row => processedIssueKeys.has(alertIssueKey(row)))
+    .reduce((sum, row) => sum + Math.abs(row.cashier.credit) - Math.abs(row.bank.credit), 0);
+  const resolvedMissingTransferTotal = dashboardMissingTransfers
+    .filter(row => invoiceResolutionReducesTotal(row.cashier))
+    .filter(row => !processedCrossMissingIds.has(`${row.cashier._fileSessionId ?? 0}:${row.cashier.id}`))
+    .reduce((sum, row) => sum + row.cashier.matchAmount, 0);
+  const resolvedMissingTransferDebit = dashboardMissingTransfers
+    .filter(row => invoiceResolutionReducesTotal(row.cashier))
+    .filter(row => !processedCrossMissingIds.has(`${row.cashier._fileSessionId ?? 0}:${row.cashier.id}`))
+    .reduce((sum, row) => sum + Math.abs(row.cashier.debit), 0);
+  const resolvedMissingTransferCredit = dashboardMissingTransfers
+    .filter(row => invoiceResolutionReducesTotal(row.cashier))
+    .filter(row => !processedCrossMissingIds.has(`${row.cashier._fileSessionId ?? 0}:${row.cashier.id}`))
+    .reduce((sum, row) => sum + Math.abs(row.cashier.credit), 0);
+  const resolvedExtraTransferTotal = dashboardExtraTransfers
+    .filter(row => processedIssueKeys.has(issueKey("extra", row.bank.id)))
+    .reduce((sum, row) => sum + row.bank.rawAmount, 0);
+  const resolvedExtraTransferDebit = dashboardExtraTransfers
+    .filter(row => processedIssueKeys.has(issueKey("extra", row.bank.id)))
+    .reduce((sum, row) => sum + Math.abs(row.bank.debit), 0);
+  const resolvedExtraTransferCredit = dashboardExtraTransfers
+    .filter(row => processedIssueKeys.has(issueKey("extra", row.bank.id)))
+    .reduce((sum, row) => sum + Math.abs(row.bank.credit), 0);
+  const merchantPurchaseRows = sourceBankRows
+    .filter(row => inReportDateRange(row))
+    .filter(row => isMerchantPurchaseDescription(row.description));
+  const merchantPurchaseTotal = merchantPurchaseRows.reduce((sum, row) =>
+    sum + (row.rawAmount || Math.abs(row.debit - row.credit)), 0
+  );
+  const reportExcludedMerchantRows = merchantPurchaseRows.map(row => {
+    const authorizationMatch = row.description.match(/\b\d{3,}\/(\d{4,})\/\d{3,}\b/);
+    return {
+      id: transactionKey(row),
+      date: row.date,
+      description: row.description,
+      authorization: authorizationMatch?.[1] ?? "",
+      amount: row.rawAmount || Math.abs(row.debit - row.credit),
+      accountType: row.accountType,
+    };
+  });
+  const internalTransferRows = sourceBankRows
+    .filter(row => inReportDateRange(row))
+    .filter(row => isExcludedInternalTransferDescription(row.description));
+  const enabledInternalTransferTotal = internalTransferRows
+    .filter(row => enabledInternalTransferKeys.has(transactionKey(row)))
+    .reduce((sum, row) => sum + (row.rawAmount || Math.abs(row.debit - row.credit)), 0);
+  const excludedInternalTransferRows = internalTransferRows.map(row => ({
+    id: transactionKey(row),
+    date: row.date,
+    description: row.description,
+    amount: row.rawAmount || Math.abs(row.debit - row.credit),
+    accountType: row.accountType,
+  }));
+  const collectionBankRows = filteredBankRows
+    .filter(row => !isMerchantPurchaseDescription(row.description))
+    .filter(row =>
+      !isExcludedInternalTransferDescription(row.description)
+      || enabledInternalTransferKeys.has(transactionKey(row))
+    );
+  const executiveBankCredit = collectionBankRows.reduce((sum, row) =>
+    sum + Math.abs(row.credit), 0
+  );
+  const executiveBankDebit = collectionBankRows.reduce((sum, row) =>
+    sum + Math.abs(row.debit), 0
+  ) + reportVisaConfirmedTotal;
+  const executiveInvoiceTotal = filteredCashierRows.reduce((sum, row) => sum + row.matchAmount, 0);
+  const executiveInvoiceDebit = filteredCashierRows.reduce((sum, row) => sum + Math.abs(row.debit), 0)
+    + reportVisaInvoiceTotal;
+  const executiveInvoiceCredit = filteredCashierRows.reduce((sum, row) => sum + Math.abs(row.credit), 0);
+  const adjustedExecutiveInvoiceDebit = executiveInvoiceDebit
+    - resolvedMissingTransferDebit
+    - resolvedAlertDebitDifference
+    + resolvedExtraTransferDebit;
+  const adjustedExecutiveInvoiceCredit = executiveInvoiceCredit
+    - resolvedMissingTransferCredit
+    - resolvedAlertCreditDifference
+    + resolvedExtraTransferCredit;
+  const executiveDebitDifference = adjustedExecutiveInvoiceDebit - executiveBankDebit;
+  const executiveCreditDifference = adjustedExecutiveInvoiceCredit - executiveBankCredit - mahmoudWalletConfirmedTotal;
+  const adjustedExecutiveInvoiceTotal = executiveInvoiceTotal
+    - resolvedMissingTransferTotal
+    - resolvedAlertInvoiceDifference
+    + resolvedExtraTransferTotal;
+  const executiveCollectionTotal = executiveBankCredit + mahmoudWalletConfirmedTotal;
+  const executiveGap = adjustedExecutiveInvoiceTotal - executiveCollectionTotal;
+  const executiveVisaTotal = reportVisaConfirmedTotal ||
+    filteredResults
+      .filter(row => row.type === "visa")
+      .reduce((sum, row) => sum + row.cashier.matchAmount, 0);
+  const dashboardChannels = [
+    {
+      label: "بنك فلسطين",
+      matcher: (row: BankRow | CashierRow) => accountChannelKey(row.accountType) === "palestine-bank",
+    },
+    {
+      label: "بال بي",
+      matcher: (row: BankRow | CashierRow) => accountChannelKey(row.accountType) === "palpay",
+    },
+    {
+      label: "جوال بي",
+      matcher: (row: BankRow | CashierRow) => accountChannelKey(row.accountType) === "jawwal-pay",
+    },
+    {
+      label: "الفيزا",
+      matcher: (row: BankRow | CashierRow) => accountChannelKey(row.accountType) === "visa",
+    },
+  ].map(channel => {
+    const invoices = filteredCashierRows
+      .filter(channel.matcher)
+      .filter(row => !mahmoudWalletInvoiceKeys.has(transactionKey(row)));
+    const transfers = collectionBankRows.filter(channel.matcher);
+    const channelResolvedMissing = dashboardMissingTransfers
+      .filter(row => invoiceResolutionReducesTotal(row.cashier) && channel.matcher(row.cashier))
+      .filter(row => !processedCrossMissingIds.has(`${row.cashier._fileSessionId ?? 0}:${row.cashier.id}`))
+      .reduce((sum, row) => sum + row.cashier.matchAmount, 0);
+    const channelResolvedMissingDebit = dashboardMissingTransfers
+      .filter(row => invoiceResolutionReducesTotal(row.cashier) && channel.matcher(row.cashier))
+      .filter(row => !processedCrossMissingIds.has(`${row.cashier._fileSessionId ?? 0}:${row.cashier.id}`))
+      .reduce((sum, row) => sum + Math.abs(row.cashier.debit), 0);
+    const channelResolvedMissingCredit = dashboardMissingTransfers
+      .filter(row => invoiceResolutionReducesTotal(row.cashier) && channel.matcher(row.cashier))
+      .filter(row => !processedCrossMissingIds.has(`${row.cashier._fileSessionId ?? 0}:${row.cashier.id}`))
+      .reduce((sum, row) => sum + Math.abs(row.cashier.credit), 0);
+    const channelResolvedExtra = dashboardExtraTransfers
+      .filter(row => processedIssueKeys.has(issueKey("extra", row.bank.id)) && channel.matcher(row.bank))
+      .reduce((sum, row) => sum + row.bank.rawAmount, 0);
+    const channelResolvedExtraDebit = dashboardExtraTransfers
+      .filter(row => processedIssueKeys.has(issueKey("extra", row.bank.id)) && channel.matcher(row.bank))
+      .reduce((sum, row) => sum + Math.abs(row.bank.debit), 0);
+    const channelResolvedExtraCredit = dashboardExtraTransfers
+      .filter(row => processedIssueKeys.has(issueKey("extra", row.bank.id)) && channel.matcher(row.bank))
+      .reduce((sum, row) => sum + Math.abs(row.bank.credit), 0);
+    const channelResolvedAlertDifference = dashboardAlertIssues
+      .filter(row => processedIssueKeys.has(alertIssueKey(row)) && channel.matcher(row.cashier))
+      .reduce((sum, row) => sum + row.cashier.matchAmount - row.bank.rawAmount, 0);
+    const channelResolvedAlertDebitDifference = dashboardAlertIssues
+      .filter(row => processedIssueKeys.has(alertIssueKey(row)) && channel.matcher(row.cashier))
+      .reduce((sum, row) => sum + Math.abs(row.cashier.debit) - Math.abs(row.bank.debit), 0);
+    const channelResolvedAlertCreditDifference = dashboardAlertIssues
+      .filter(row => processedIssueKeys.has(alertIssueKey(row)) && channel.matcher(row.cashier))
+      .reduce((sum, row) => sum + Math.abs(row.cashier.credit) - Math.abs(row.bank.credit), 0);
+    const baseInvoiceTotal = channel.label === "الفيزا"
+      ? reportVisaInvoiceTotal
+      : invoices.reduce((sum, row) => sum + row.matchAmount, 0);
+    const targetCrossInvoices = processedCrossChannelTransfers.filter(pair =>
+      channel.matcher(pair.extra.bank)
+    );
+    const sourceCrossInvoices = processedCrossChannelTransfers.filter(pair =>
+      channel.matcher(pair.missing.cashier)
+    );
+    const sourceCrossInvoiceTotal = sourceCrossInvoices.reduce((sum, pair) =>
+      sum + pair.missing.cashier.matchAmount, 0
+    );
+    const targetCrossInvoiceTotal = targetCrossInvoices.reduce((sum, pair) =>
+      sum + pair.missing.cashier.matchAmount, 0
+    );
+    const invoiceTotal = baseInvoiceTotal
+      - channelResolvedMissing
+      - sourceCrossInvoiceTotal
+      - channelResolvedAlertDifference
+      + targetCrossInvoiceTotal
+      + channelResolvedExtra;
+    const transferDebit = channel.label === "الفيزا"
+      ? reportVisaConfirmedTotal
+      : transfers.reduce((sum, row) => sum + Math.abs(row.debit), 0);
+    const transferCredit = channel.label === "الفيزا"
+      ? 0
+      : transfers.reduce((sum, row) => sum + Math.abs(row.credit), 0);
+    const targetCrossDebit = targetCrossInvoices.reduce((sum, pair) =>
+      sum + Math.abs(pair.missing.cashier.debit), 0
+    );
+    const targetCrossCredit = targetCrossInvoices.reduce((sum, pair) =>
+      sum + Math.abs(pair.missing.cashier.credit), 0
+    );
+    const sourceCrossDebit = sourceCrossInvoices.reduce((sum, pair) =>
+      sum + Math.abs(pair.missing.cashier.debit), 0
+    );
+    const sourceCrossCredit = sourceCrossInvoices.reduce((sum, pair) =>
+      sum + Math.abs(pair.missing.cashier.credit), 0
+    );
+    const invoiceDebit = channel.label === "الفيزا"
+      ? reportVisaInvoiceTotal
+      : invoices.reduce((sum, row) => sum + Math.abs(row.debit), 0)
+        - channelResolvedMissingDebit
+        - sourceCrossDebit
+        + targetCrossDebit
+        - channelResolvedAlertDebitDifference
+        + channelResolvedExtraDebit;
+    const invoiceCredit = channel.label === "الفيزا"
+      ? 0
+      : invoices.reduce((sum, row) => sum + Math.abs(row.credit), 0)
+        - channelResolvedMissingCredit
+        - sourceCrossCredit
+        + targetCrossCredit
+        - channelResolvedAlertCreditDifference
+        + channelResolvedExtraCredit;
+    const transferTotal = channel.label === "الفيزا" ? transferDebit : transferCredit;
+    const debitDifference = invoiceDebit - transferDebit;
+    const creditDifference = invoiceCredit - transferCredit;
+    const beforeInvoiceTotal = channel.label === "الفيزا"
+      ? reportVisaInvoiceTotal
+      : invoices.reduce((sum, row) => sum + row.matchAmount, 0);
+    const beforeInvoiceDebit = channel.label === "الفيزا"
+      ? reportVisaInvoiceTotal
+      : invoices.reduce((sum, row) => sum + Math.abs(row.debit), 0);
+    const beforeInvoiceCredit = channel.label === "الفيزا"
+      ? 0
+      : invoices.reduce((sum, row) => sum + Math.abs(row.credit), 0);
+    const beforeTransferDebit = channel.label === "الفيزا"
+      ? reportVisaConfirmedTotal
+      : transfers.reduce((sum, row) => sum + Math.abs(row.debit), 0);
+    const beforeTransferCredit = channel.label === "الفيزا"
+      ? 0
+      : transfers.reduce((sum, row) => sum + Math.abs(row.credit), 0);
+    const missingTransferCount = dashboardMissingTransfers.filter(row =>
+      channel.matcher(row.cashier)
+      && !invoiceResolutionFor(row.cashier)
+      && !processedIssueKeys.has(issueKey("missing", row.cashier.id))
+    ).length;
+    const extraTransferCount = dashboardExtraTransfers.filter(row =>
+      channel.matcher(row.bank)
+      && !processedIssueKeys.has(issueKey("extra", row.bank.id))
+    ).length;
+    const unresolvedCrossChannelCount = crossChannelPairs.filter(pair =>
+      !pair.processed &&
+      (channel.matcher(pair.missing.cashier) || channel.matcher(pair.extra.bank))
+    ).length;
+    return {
+      ...channel,
+      invoiceTotal,
+      transferTotal,
+      transferDebit,
+      transferCredit,
+      invoiceDebit,
+      invoiceCredit,
+      debitDifference,
+      creditDifference,
+      beforeInvoiceTotal,
+      beforeInvoiceDebit,
+      beforeInvoiceCredit,
+      beforeTransferDebit,
+      beforeTransferCredit,
+      difference: invoiceTotal - transferTotal,
+      unmatchedCount: missingTransferCount + extraTransferCount + unresolvedCrossChannelCount,
+    };
+  });
+  const dashboardVisaRows = filteredResults
+    .filter(row => row.type === "visa")
+    .map(row => row as Extract<MatchResult, { type: "visa" }>);
+  const exportReportExcel = () => {
+    const workbook = XLSX.utils.book_new();
+    const addSheet = (name: string, headers: string[], rows: unknown[][]) => {
+      const sheet = XLSX.utils.aoa_to_sheet([headers, ...rows]);
+      sheet["!cols"] = headers.map((header, columnIndex) => {
+        const longest = rows.reduce((length, row) => Math.max(length, row[columnIndex] == null ? 0 : String(row[columnIndex]).length), 0);
+        return { wch: Math.min(46, Math.max(12, header.length + 3, longest + 2)) };
+      });
+      sheet["!rows"] = [{ hpt: 26 }];
+      XLSX.utils.book_append_sheet(workbook, sheet, name.slice(0, 31));
+    };
+
+    addSheet("الملخص", ["البند", "القيمة", "الوحدة"], [
+      ["إجمالي الفواتير المسجلة", roundReportAmount(adjustedExecutiveInvoiceTotal), "شيكل"],
+      ["إجمالي التحصيل الفعلي", roundReportAmount(executiveCollectionTotal), "شيكل"],
+      ["حوالات محفظة محمود الواصل والمثبت", roundReportAmount(mahmoudWalletConfirmedTotal), "شيكل"],
+      ["إجمالي فواتير محفظة محمود", roundReportAmount(mahmoudWalletInvoiceTotal), "شيكل"],
+      ["فرق المدين", roundReportAmount(executiveDebitDifference), "شيكل"],
+      ["فرق الدائن", roundReportAmount(executiveCreditDifference), "شيكل"],
+      ["عمولات مشتريات التجار المستبعدة", roundReportAmount(merchantPurchaseTotal), "شيكل"],
+      ["الحركات الداخلية المفعلة", roundReportAmount(enabledInternalTransferTotal), "شيكل"],
+      ["من تاريخ", reportDateFrom || "الكل", ""],
+      ["إلى تاريخ", reportDateTo || "الكل", ""],
+    ]);
+
+    addSheet("مصفوفة القنوات", ["القناة", "الفواتير المسجلة", "دائن وارد", "مدين صادر", "فرق المدين", "فرق الدائن", "الحالة"], dashboardChannels.map(channel => [
+      channel.label,
+      roundReportAmount(channel.invoiceTotal),
+      roundReportAmount(channel.transferCredit),
+      roundReportAmount(channel.transferDebit),
+      roundReportAmount(channel.debitDifference),
+      roundReportAmount(channel.creditDifference),
+      Math.abs(channel.debitDifference) < 0.01 && Math.abs(channel.creditDifference) < 0.01
+        ? "متطابق"
+        : channel.debitDifference > 0.01
+          ? "فاتورة زيادة"
+          : channel.debitDifference < -0.01
+            ? "حوالة زيادة"
+            : channel.creditDifference > 0.01
+              ? "فاتورة زيادة"
+              : "حوالة زيادة",
+    ]));
+
+    addSheet("شاشة المدين", ["القناة", "مدين الفواتير", "مدين الحوالات", "فرق المدين", "الحالة"], dashboardChannels.map(channel => [
+      channel.label,
+      roundReportAmount(channel.invoiceDebit),
+      roundReportAmount(channel.transferDebit),
+      roundReportAmount(channel.debitDifference),
+      Math.abs(channel.debitDifference) < 0.01 ? "متطابق" : channel.debitDifference > 0 ? "فاتورة زيادة" : "حوالة زيادة",
+    ]));
+
+    addSheet("شاشة الدائن", ["القناة", "دائن الفواتير", "دائن الحوالات", "فرق الدائن", "الحالة"], dashboardChannels.map(channel => [
+      channel.label,
+      roundReportAmount(channel.invoiceCredit),
+      roundReportAmount(channel.transferCredit),
+      roundReportAmount(channel.creditDifference),
+      Math.abs(channel.creditDifference) < 0.01 ? "متطابق" : channel.creditDifference > 0 ? "فاتورة زيادة" : "حوالة زيادة",
+    ]));
+
+    addSheet("قبل وبعد المعالجة", [
+      "مرحلة", "القناة", "إجمالي الفواتير", "فواتير مدين", "فواتير دائن",
+      "حوالات مدين", "حوالات دائن", "فرق المدين", "فرق الدائن",
+    ], dashboardChannels.flatMap(channel => [
+      [
+        "قبل المعالجة",
+        channel.label,
+        roundReportAmount(channel.beforeInvoiceTotal),
+        roundReportAmount(channel.beforeInvoiceDebit),
+        roundReportAmount(channel.beforeInvoiceCredit),
+        roundReportAmount(channel.beforeTransferDebit),
+        roundReportAmount(channel.beforeTransferCredit),
+        roundReportAmount(channel.beforeInvoiceDebit - channel.beforeTransferDebit),
+        roundReportAmount(channel.beforeInvoiceCredit - channel.beforeTransferCredit),
+      ],
+      [
+        "بعد المعالجة",
+        channel.label,
+        roundReportAmount(channel.invoiceTotal),
+        roundReportAmount(channel.invoiceDebit),
+        roundReportAmount(channel.invoiceCredit),
+        roundReportAmount(channel.transferDebit),
+        roundReportAmount(channel.transferCredit),
+        roundReportAmount(channel.debitDifference),
+        roundReportAmount(channel.creditDifference),
+      ],
+    ]));
+
+    addSheet("فواتير بلا حوالات", ["رقم الفاتورة", "القيد", "التاريخ", "اسم الزبون", "المبلغ", "الحالة"], dashboardMissingTransfers.map(row => [
+      row.cashier.invoiceNumber || "",
+      row.cashier.ref || "",
+      row.cashier.date || "",
+      row.cashier.name || row.cashier.rawName,
+      roundReportAmount(row.cashier.matchAmount),
+      invoiceResolutionStatus(row.cashier),
+    ]));
+
+    addSheet("حوالات بلا فواتير", ["التاريخ", "القناة", "المرجع", "البيان", "المبلغ", "الحالة"], dashboardExtraTransfers.map(row => [
+      row.bank.date || "",
+      row.bank.accountType || "",
+      row.bank.ref || "",
+      row.bank.description,
+      roundReportAmount(row.bank.rawAmount),
+      processedIssueKeys.has(issueKey("extra", row.bank.id)) ? "تمت المعالجة" : "غير معالجة",
+    ]));
+
+    addSheet("اختلاف القنوات", ["فاتورة مسجلة في", "الحوالة واردة إلى", "المبلغ", "رقم القيد", "رقم الحوالة", "الحالة"], crossChannelPairs.map(pair => [
+      pair.missing.cashier.accountType || "",
+      pair.extra.bank.accountType || "",
+      roundReportAmount(pair.missing.cashier.matchAmount),
+      pair.missing.cashier.ref || "",
+      pair.extra.bank.ref || pair.extra.bank.description,
+      pair.processed ? "تمت المعالجة" : "غير معالجة",
+    ]));
+
+    addSheet("حالات المراجعة", ["التاريخ", "الاسم", "الفاتورة", "الحوالة", "الفرق", "الحالة"], dashboardAlertIssues.map(row => {
+      const difference = roundReportAmount(Math.abs(row.bank.rawAmount - row.cashier.matchAmount));
+      const key = alertIssueKey(row);
+      return [
+        row.cashier.date || row.bank.date || "",
+        row.cashier.name || row.cashier.rawName,
+        roundReportAmount(row.cashier.matchAmount),
+        roundReportAmount(row.bank.rawAmount),
+        difference,
+        processedIssueKeys.has(key)
+          ? `تمت المعالجة${difference <= 2.01 ? " — فرق طفيف" : ""}`
+          : difference <= 2.01
+            ? "خصم/سرقة طفيفة محتملة"
+            : "تستدعي المراجعة",
+      ];
+    }));
+
+    addSheet("عمولة التجار", ["التاريخ", "رقم التفويض", "البيان", "القناة", "المبلغ"], reportExcludedMerchantRows.map(row => [
+      row.date || "",
+      row.authorization || "",
+      row.description,
+      row.accountType || "",
+      roundReportAmount(row.amount),
+    ]));
+
+    addSheet("الحركات الداخلية", ["التاريخ", "البيان", "القناة", "المبلغ", "الحالة"], excludedInternalTransferRows.map(row => {
+      const enabled = enabledInternalTransferKeys.has(row.id);
+      return [
+        row.date || "",
+        row.description,
+        row.accountType || "",
+        roundReportAmount(row.amount),
+        enabled ? "مفعلة — مجموعة بالحوالات" : "مستبعدة",
+      ];
+    }));
+
+    addSheet("الفيزا", ["رقم الفاتورة", "التاريخ", "اسم الزبون", "الكارد", "المبلغ", "الحالة"], reportVisaInvoices.map(invoice => [
+      invoice.number || "",
+      invoice.date || "",
+      invoice.customer || "",
+      invoice.card || "",
+      roundReportAmount(invoice.amount),
+      reportVisaConfirmedInvoices.some(row => row.id === invoice.id) ? "مؤكد" : "غير مؤكد",
+    ]));
+    addSheet("محفظة محمود", ["الاسم", "رقم الفاتورة", "رقم القيد", "التاريخ", "القناة المسجلة", "نوع الحركة", "المبلغ"], [
+      ["ملخص", "", "", "", "إجمالي الفواتير", "", roundReportAmount(mahmoudWalletInvoiceTotal)],
+      ["ملخص", "", "", "", "الحوالات الواصل والمثبت", "", roundReportAmount(mahmoudWalletConfirmedTotal)],
+      ["ملخص", "", "", "", "الفرق", "", roundReportAmount(mahmoudWalletDifference)],
+      ...filteredMahmoudWalletInvoices.map(row => [
+        row.name || row.rawName || "",
+        row.invoiceNumber || "",
+        row.ref || "",
+        row.date || "",
+        row.accountType || "قناة غير محددة",
+        row.type || "",
+        roundReportAmount(row.matchAmount),
+      ]),
+    ]);
+    void dashboardVisaRows;
+
+    const dateSuffix = reportDateFrom || reportDateTo
+      ? `${reportDateFrom || "من-البداية"}-الى-${reportDateTo || "اليوم"}`
+      : new Date().toISOString().slice(0, 10);
+    XLSX.writeFile(workbook, `تقرير-التسوية-${dateSuffix}.xlsx`);
+  };
   return (
     <div dir="rtl" className="report-page min-h-[100dvh] bg-background p-4 sm:p-8">
       <div className="mx-auto max-w-6xl space-y-6">
@@ -3608,12 +4844,991 @@ function ReportPage({
             <p className="mt-2 text-sm text-muted-foreground">صورة واحدة لما سُجّل، وما بقي يحتاج قراراً.</p>
           </div>
           <div className="flex flex-wrap items-center gap-2 report-actions">
+            <button onClick={exportReportExcel} className="flex items-center gap-2 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-sm font-semibold text-emerald-700 hover:bg-emerald-100">
+              <Download className="h-4 w-4" /> تصدير Excel — كل قسم بشيت
+            </button>
             <button onClick={() => window.print()} className="flex items-center gap-2 rounded-xl border border-primary/30 bg-primary/5 px-4 py-2.5 text-sm font-semibold text-primary hover:bg-primary/10">
               <Download className="h-4 w-4" /> تنزيل PDF
             </button>
             <button onClick={onBack} className="flex items-center gap-2 rounded-xl border bg-card px-4 py-2.5 text-sm font-semibold hover:bg-muted"><ArrowUpRight className="h-4 w-4 rotate-180" /> العودة إلى مساحة العمل</button>
           </div>
         </header>
+        <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <h2 className="font-bold">لوحة الإجماليات الذكية</h2>
+              <p className="mt-1 text-xs text-muted-foreground">تصفية حسب تاريخ الحركة، ثم الانتقال مباشرة إلى القناة والحركة التي سببت الفرق.</p>
+            </div>
+          </div>
+          <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-4">
+            <label className="text-xs font-semibold text-muted-foreground">
+              من تاريخ
+              <input type="date" value={reportDateFrom} onChange={event => setReportDateFrom(event.target.value)} className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-900" />
+            </label>
+            <label className="text-xs font-semibold text-muted-foreground">
+              إلى تاريخ
+              <input type="date" value={reportDateTo} onChange={event => setReportDateTo(event.target.value)} className="mt-1.5 w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-900" />
+            </label>
+            <button type="button" onClick={() => { setReportDateFrom(""); setReportDateTo(""); }} className="h-[42px] self-end rounded-xl border border-slate-200 px-4 text-xs font-semibold text-slate-600 hover:bg-slate-50">
+              إظهار جميع التواريخ
+            </button>
+            <div className="h-[42px] self-end rounded-xl bg-slate-50 px-3 py-2 text-left">
+              <div className="text-[10px] text-muted-foreground">الفواتير المفروزة</div>
+              <div className="font-mono text-sm font-bold">{filteredStageAInvoices.length || filteredCashierRows.length}</div>
+            </div>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
+            <div className="rounded-xl border border-blue-100 bg-blue-50/60 p-4">
+              <div className="text-xs text-muted-foreground">إجمالي الفواتير المسجلة</div>
+              <div className="mt-2 font-mono text-xl font-bold text-blue-800">{fmtNum(adjustedExecutiveInvoiceTotal)} ₪</div>
+              <div className="mt-1 text-[11px] text-muted-foreground">{filteredCashierRows.length} حركة أصلية · تعديل المعالجة الصافي {fmtNum(resolvedMissingTransferTotal + resolvedAlertInvoiceDifference - resolvedExtraTransferTotal)} ₪</div>
+            </div>
+            <div className="rounded-xl border border-cyan-100 bg-cyan-50/60 p-4">
+              <div className="text-xs text-muted-foreground">إجمالي التحصيل الفعلي</div>
+              <div className="mt-2 font-mono text-xl font-bold text-cyan-800">{fmtNum(executiveCollectionTotal)} ₪</div>
+              <div className="mt-1 flex flex-wrap gap-x-3 text-[11px] text-muted-foreground">
+                <span>دائن (وارد): {fmtNum(executiveBankCredit)} ₪</span>
+                <span>محفظة محمود (يدوي): {fmtNum(mahmoudWalletConfirmedTotal)} ₪</span>
+                <span>مدين (صادر): {fmtNum(executiveBankDebit)} ₪</span>
+              </div>
+            </div>
+            <button type="button" aria-haspopup="dialog" onClick={() => { setDebitDifferenceView("before"); setDebitDifferenceDetail("الإجمالي") }} className={`rounded-xl border p-4 text-right ${Math.abs(executiveDebitDifference) < 0.01 ? "border-emerald-200 bg-emerald-50/60" : executiveDebitDifference > 0 ? "border-red-200 bg-red-50/60" : "border-amber-200 bg-amber-50/70"} ${Math.abs(executiveDebitDifference) >= 0.01 ? "cursor-pointer hover:ring-2 hover:ring-orange-200" : ""}`}>
+              <div className="text-xs text-muted-foreground">فرق المدين</div>
+              <div className={`mt-2 font-mono text-xl font-bold ${executiveDebitDifference > 0 ? "text-red-700" : executiveDebitDifference < 0 ? "text-amber-700" : "text-emerald-700"}`}>{executiveDebitDifference > 0 ? "+" : ""}{fmtNum(executiveDebitDifference)} ₪</div>
+              <div className="mt-1 text-[11px] text-muted-foreground">
+                {Math.abs(executiveDebitDifference) < 0.01 ? "متطابق" : executiveDebitDifference > 0 ? "فاتورة زيادة" : "حوالة زيادة"}
+                {Math.abs(executiveDebitDifference) >= 0.01 && " · اضغط لعرض المصدر"}
+              </div>
+            </button>
+            <div className={`rounded-xl border p-4 ${Math.abs(executiveCreditDifference) < 0.01 ? "border-emerald-200 bg-emerald-50/60" : executiveCreditDifference > 0 ? "border-red-200 bg-red-50/60" : "border-amber-200 bg-amber-50/70"}`}>
+              <div className="text-xs text-muted-foreground">فرق الدائن</div>
+              <div className={`mt-2 font-mono text-xl font-bold ${executiveCreditDifference > 0 ? "text-red-700" : executiveCreditDifference < 0 ? "text-amber-700" : "text-emerald-700"}`}>{executiveCreditDifference > 0 ? "+" : ""}{fmtNum(executiveCreditDifference)} ₪</div>
+              <div className="mt-1 text-[11px] text-muted-foreground">
+                {Math.abs(executiveCreditDifference) < 0.01 ? "متطابق" : executiveCreditDifference > 0 ? "فاتورة زيادة" : "حوالة زيادة"}
+              </div>
+            </div>
+            <div className="rounded-xl border border-violet-100 bg-violet-50/60 p-4">
+              <div className="text-xs text-muted-foreground">إجمالي الفيزا المطابق</div>
+              <div className="mt-2 font-mono text-xl font-bold text-violet-800">{fmtNum(executiveVisaTotal)} ₪</div>
+              <div className="mt-1 text-[11px] text-muted-foreground">{reportVisaConfirmedInvoices.length} فاتورة مؤكدة · {reportVisaSony.length} سوني · {reportVisaAuthorizations.length} تفويض</div>
+            </div>
+            <div className="rounded-xl border border-fuchsia-100 bg-fuchsia-50/60 p-4">
+              <div className="text-xs text-muted-foreground">محفظة محمود</div>
+              <div className="mt-2 font-mono text-xl font-bold text-fuchsia-800">{fmtNum(mahmoudWalletInvoiceTotal)} ₪ فواتير</div>
+              <div className="mt-1 text-[11px] text-muted-foreground">الواصل والمثبت: {fmtNum(mahmoudWalletConfirmedTotal)} ₪</div>
+            </div>
+          </div>
+          <div className="overflow-x-auto rounded-xl border">
+            <table className="w-full min-w-[760px] text-sm">
+              <thead className="bg-slate-50 text-xs text-muted-foreground">
+                <tr>
+                  <th className="px-4 py-3 text-right">القناة</th>
+                  <th className="px-4 py-3 text-right">الفواتير المسجلة</th>
+                  <th className="px-4 py-3 text-right">دائن — وارد</th>
+                  <th className="px-4 py-3 text-right">مدين — صادر</th>
+                  <th className="px-4 py-3 text-right">فرق المدين</th>
+                  <th className="px-4 py-3 text-right">فرق الدائن</th>
+                  <th className="px-4 py-3 text-right">الحالات غير المطابقة</th>
+                  <th className="px-4 py-3 text-right">الحالة</th>
+                </tr>
+              </thead>
+              <tbody>
+                {dashboardChannels.map(channel => (
+                  <tr key={channel.label} className="border-t bg-white">
+                    <td className="px-4 py-3 font-bold">{channel.label}</td>
+                    <td className="px-4 py-3 font-mono">{fmtNum(channel.invoiceTotal)} ₪</td>
+                    <td className="px-4 py-3 font-mono text-cyan-700">{fmtNum(channel.transferCredit)} ₪</td>
+                    <td className="px-4 py-3 font-mono text-orange-700">{fmtNum(channel.transferDebit)} ₪</td>
+                    <td className="px-4 py-3">
+                      <button type="button" aria-haspopup="dialog" onClick={() => { setDebitDifferenceView("before"); setDebitDifferenceDetail(channel.label) }} className={`font-mono font-bold underline decoration-dotted underline-offset-4 ${channel.debitDifference > 0 ? "text-red-700" : channel.debitDifference < 0 ? "text-amber-700" : "text-emerald-700"} ${Math.abs(channel.debitDifference) >= 0.01 ? "hover:opacity-70" : ""}`}>
+                        {channel.debitDifference > 0 ? "+" : ""}{fmtNum(channel.debitDifference)} ₪
+                      </button>
+                    </td>
+                    <td className={`px-4 py-3 font-mono font-bold ${channel.creditDifference > 0 ? "text-red-700" : channel.creditDifference < 0 ? "text-amber-700" : "text-emerald-700"}`}>{channel.creditDifference > 0 ? "+" : ""}{fmtNum(channel.creditDifference)} ₪</td>
+                    <td className="px-4 py-3">{channel.unmatchedCount}</td>
+                    <td className="px-4 py-3">
+                      {Math.abs(channel.debitDifference) < 0.01 && Math.abs(channel.creditDifference) < 0.01
+                        ? "متطابق"
+                        : channel.debitDifference > 0.01
+                          ? "فاتورة زيادة"
+                          : channel.debitDifference < -0.01
+                            ? "حوالة زيادة"
+                            : channel.creditDifference > 0.01
+                              ? "فاتورة زيادة"
+                              : "حوالة زيادة"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div className="flex flex-wrap gap-2 border-b border-slate-200">
+            {([
+              ["missingTransfers", "فواتير بلا حوالات", dashboardMissingTransfers.length],
+              ["extraTransfers", "حوالات زيادة بلا فواتير", dashboardExtraTransfers.length],
+              ["crossChannel", "اختلاف القنوات", crossChannelPairs.length],
+              ["debit", "شاشة المدين", dashboardChannels.filter(channel => Math.abs(channel.debitDifference) >= 0.01).length],
+              ["credit", "شاشة الدائن", dashboardChannels.filter(channel => Math.abs(channel.creditDifference) >= 0.01).length],
+              ["comparison", "قبل وبعد المعالجة", processedIssueKeys.size],
+              ["alerts", "حالات تستدعي المراجعة", dashboardAlertIssues.length],
+              ["visa", "تقرير الفيزا والعمولات", reportVisaInvoices.length],
+              ["mahmoudWallet", "محفظة محمود", reportMahmoudWalletInvoices.length],
+              ["excluded", "المستبعدات والحركات الداخلية", reportExcludedMerchantRows.length + internalTransferRows.length],
+            ] as const).map(([id, label, count]) => (
+              <button key={id} type="button" onClick={() => setReportDetailTab(id)} className={`px-3 py-2 text-xs font-semibold ${reportDetailTab === id ? "border-b-2 border-blue-600 text-blue-700" : "text-slate-500"}`}>
+                {label} <span className="mr-1 rounded-full bg-slate-100 px-1.5 py-0.5 font-mono">{count}</span>
+              </button>
+            ))}
+          </div>
+          {reportDetailTab === "missingTransfers" && (
+            <div className="max-h-80 overflow-auto rounded-xl border">
+              {dashboardMissingTransfers.length ? dashboardMissingTransfers.map((row, index) => (
+                <div key={`${row.cashier.id}-${index}`} className="grid gap-2 border-b px-4 py-3 text-xs sm:grid-cols-5">
+                  <button type="button" aria-haspopup="dialog" onClick={() => openInvoiceAction(row.cashier)} className="text-right font-bold text-blue-800 underline decoration-dotted underline-offset-4 hover:text-blue-950">
+                    {row.cashier.name || row.cashier.rawName}
+                  </button>
+                  <span>التاريخ: {row.cashier.date || "—"}</span><span>القيد: {row.cashier.ref || "—"}</span><span>رقم الفاتورة: {row.cashier.invoiceNumber || "—"}</span><span className="font-mono text-red-700">{fmtNum(row.cashier.matchAmount)} ₪</span>
+                  {(() => {
+                    const matchingBankTransfer = dashboardExtraTransfers.find(bankRow =>
+                      Math.abs(bankRow.bank.rawAmount - row.cashier.matchAmount) <= 0.01
+                    );
+                    const crossChannel = /بال\s*بي|palpay/i.test(row.cashier.accountType || "")
+                      && matchingBankTransfer
+                      && /بنك\s*فلسطين|bop|pals/i.test(matchingBankTransfer.bank.accountType || "");
+                    return (
+                      <div className="flex flex-wrap items-center gap-2 text-slate-700 sm:col-span-5">
+                        {crossChannel
+                          ? `معالجة متقاطعة: خصم فاتورة بال بي وإضافة حوالة بنك فلسطين بقيمة ${fmtNum(row.cashier.matchAmount)} ₪`
+                          : invoiceResolutionStatus(row.cashier)}
+                        <button type="button" onClick={() => openInvoiceAction(row.cashier)}
+                          className="rounded-lg border border-blue-300 bg-blue-50 px-3 py-1.5 text-xs font-bold text-blue-800 hover:bg-blue-100">
+                          اختيار إجراء المعالجة
+                        </button>
+                      </div>
+                    );
+                  })()}
+                </div>
+              )) : <div className="p-8 text-center text-xs text-muted-foreground">لا توجد فواتير بلا حوالات ضمن الفلتر.</div>}
+            </div>
+          )}
+          {reportDetailTab === "extraTransfers" && (
+            <div className="max-h-80 overflow-auto rounded-xl border">
+              {dashboardExtraTransfers.length ? dashboardExtraTransfers.map((row, index) => (
+                <div key={`${row.bank.id}-${index}`} className="grid gap-2 border-b px-4 py-3 text-xs sm:grid-cols-5">
+                  <strong>{row.bank.description}</strong><span>التاريخ: {row.bank.date || "—"}</span><span>المرجع: {row.bank.ref || "—"}</span><span>القناة: {row.bank.accountType || "—"}</span><span className="font-mono text-amber-700">{fmtNum(row.bank.rawAmount)} ₪</span>
+                  {(() => {
+                    const matchingInvoice = dashboardMissingTransfers.find(cashierRow =>
+                      Math.abs(cashierRow.cashier.matchAmount - row.bank.rawAmount) <= 0.01
+                    );
+                    const crossChannel = matchingInvoice
+                      && /بال\s*بي|palpay/i.test(matchingInvoice.cashier.accountType || "")
+                      && /بنك\s*فلسطين|bop|pals/i.test(row.bank.accountType || "");
+                    const key = issueKey("extra", row.bank.id);
+                    const processed = processedIssueKeys.has(key);
+                    return (
+                      <div className="flex flex-wrap items-center gap-2 text-slate-700 sm:col-span-5">
+                        {crossChannel
+                          ? `معالجة متقاطعة: إضافة الحوالة إلى بنك فلسطين بقيمة ${fmtNum(row.bank.rawAmount)} ₪ وخصم فاتورة بال بي`
+                          : "معالجة الحوالة: إضافة الحوالة إلى إجمالي القناة"}
+                        <button type="button" onClick={() => void toggleProcessedIssue(key)}
+                          className={`rounded-lg border px-3 py-1.5 text-xs font-bold ${processed ? "border-emerald-300 bg-emerald-50 text-emerald-800" : "border-blue-300 bg-blue-50 text-blue-800 hover:bg-blue-100"}`}>
+                          {processed ? "تمت المعالجة" : "اضغط للمعالجة"}
+                        </button>
+                        {processed && <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">تمت المعالجة</span>}
+                      </div>
+                    );
+                  })()}
+                </div>
+              )) : <div className="p-8 text-center text-xs text-muted-foreground">لا توجد حوالات زيادة ضمن الفلتر.</div>}
+            </div>
+          )}
+          {reportDetailTab === "crossChannel" && (
+            <div className="overflow-hidden rounded-xl border">
+              <div className="grid gap-3 border-b bg-indigo-50/70 p-4 sm:grid-cols-4">
+                <div className="rounded-lg border border-indigo-100 bg-white p-3">
+                  <div className="text-[11px] text-muted-foreground">عدد اختلافات القنوات</div>
+                  <div className="mt-1 font-mono text-lg font-bold text-indigo-800">{crossChannelPairs.length}</div>
+                </div>
+                <div className="rounded-lg border border-indigo-100 bg-white p-3">
+                  <div className="text-[11px] text-muted-foreground">إجمالي المبالغ قبل المعالجة</div>
+                  <div className="mt-1 font-mono text-lg font-bold text-indigo-800">
+                    {fmtNum(crossChannelPairs.reduce((sum, pair) => sum + pair.missing.cashier.matchAmount, 0))} ₪
+                  </div>
+                </div>
+                <div className="rounded-lg border border-emerald-100 bg-white p-3">
+                  <div className="text-[11px] text-muted-foreground">تمت معالجته</div>
+                  <div className="mt-1 font-mono text-lg font-bold text-emerald-700">
+                    {crossChannelPairs.filter(pair => pair.processed).length}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-amber-100 bg-white p-3">
+                  <div className="text-[11px] text-muted-foreground">لم تتم معالجته بعد</div>
+                  <div className="mt-1 font-mono text-lg font-bold text-amber-700">
+                    {crossChannelPairs.filter(pair => !pair.processed).length}
+                  </div>
+                </div>
+              </div>
+              <div className="grid grid-cols-7 gap-2 border-b bg-indigo-50 px-4 py-3 text-xs font-bold text-indigo-900">
+                <span>فاتورة مسجلة في</span>
+                <span>الحوالة واردة إلى</span>
+                <span>المبلغ</span>
+                <span>قبل المعالجة</span>
+                <span>بعد المعالجة</span>
+                <span>رقم الحركة</span>
+                <span>الإجراء</span>
+              </div>
+              {crossChannelPairs.length ? crossChannelPairs.map(pair => {
+                const missingKey = issueKey("missing", pair.missing.cashier.id);
+                const extraKey = issueKey("extra", pair.extra.bank.id);
+                const processed = pair.processed;
+                const source = pair.missing.cashier.accountType || "قناة غير محددة";
+                const destination = pair.extra.bank.accountType || "بنك فلسطين";
+                return (
+                  <div key={`${missingKey}-${extraKey}`} className="grid grid-cols-7 gap-2 border-b px-4 py-3 text-xs last:border-b-0">
+                    <strong className="text-red-700">{source}</strong>
+                    <strong className="text-emerald-700">{destination}</strong>
+                    <span className="font-mono font-bold">{fmtNum(pair.missing.cashier.matchAmount)} ₪</span>
+                    <span>فاتورة في {source} / حوالة في {destination}</span>
+                    <span>{processed ? `نقل الفاتورة إلى ${destination}` : "لم تتم المعالجة"}</span>
+                    <span className="truncate" title={pair.extra.bank.ref || ""}>{pair.extra.bank.ref || pair.extra.bank.description}</span>
+                    <button type="button"
+                      onClick={() => void onToggleCrossChannelTransfer?.(pair.missing.cashier, pair.extra.bank)}
+                      className={`rounded-lg border px-3 py-1.5 text-xs font-bold ${processed ? "border-emerald-300 bg-emerald-50 text-emerald-800" : "border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100"}`}>
+                      {processed ? "إلغاء المعالجة" : "معالجة هذه الفاتورة"}
+                    </button>
+                  </div>
+                );
+              }) : (
+                <div className="p-8 text-center text-xs text-muted-foreground">لا توجد اختلافات قنوات مطابقة حالياً.</div>
+              )}
+            </div>
+          )}
+          {reportDetailTab === "debit" && (
+            <div className="overflow-hidden rounded-xl border">
+              <div className="grid grid-cols-5 gap-2 border-b bg-orange-50 px-4 py-3 text-xs font-bold text-orange-900">
+                <span>القناة</span>
+                <span>مدين الفواتير</span>
+                <span>مدين الحوالات</span>
+                <span>فرق المدين</span>
+                <span>الحالة</span>
+              </div>
+              {dashboardChannels.map(channel => (
+                <div key={channel.label} className="grid grid-cols-5 gap-2 border-b px-4 py-3 text-xs last:border-b-0">
+                  <strong>{channel.label}</strong>
+                  <span className="font-mono">{fmtNum(channel.invoiceDebit)} ₪</span>
+                  <span className="font-mono">{fmtNum(channel.transferDebit)} ₪</span>
+                  <button type="button" aria-haspopup="dialog" onClick={() => { setDebitDifferenceView("before"); setDebitDifferenceDetail(channel.label) }} className={`font-mono text-right font-bold underline decoration-dotted underline-offset-4 ${channel.debitDifference > 0 ? "text-red-700" : channel.debitDifference < 0 ? "text-amber-700" : "text-emerald-700"}`}>
+                    {channel.debitDifference > 0 ? "+" : ""}{fmtNum(channel.debitDifference)} ₪
+                  </button>
+                  <span>{Math.abs(channel.debitDifference) < 0.01 ? "متطابق" : channel.debitDifference > 0 ? "فاتورة زيادة" : "حوالة زيادة"}</span>
+                </div>
+              ))}
+              <div className="grid grid-cols-5 gap-2 bg-slate-50 px-4 py-3 text-xs font-bold">
+                <span>الإجمالي</span>
+                <span className="font-mono">{fmtNum(adjustedExecutiveInvoiceDebit)} ₪</span>
+                <span className="font-mono">{fmtNum(executiveBankDebit)} ₪</span>
+                <span className={`font-mono ${executiveDebitDifference > 0 ? "text-red-700" : executiveDebitDifference < 0 ? "text-amber-700" : "text-emerald-700"}`}>{executiveDebitDifference > 0 ? "+" : ""}{fmtNum(executiveDebitDifference)} ₪</span>
+                <span>فرق المدين فقط</span>
+              </div>
+            </div>
+          )}
+          {reportDetailTab === "comparison" && (
+            <div className="space-y-3">
+              {dashboardChannels.map(channel => {
+                const beforeDebitDifference = channel.beforeInvoiceDebit - channel.beforeTransferDebit;
+                const beforeCreditDifference = channel.beforeInvoiceCredit - channel.beforeTransferCredit;
+                const afterDebitDifference = channel.debitDifference;
+                const afterCreditDifference = channel.creditDifference;
+                return (
+                  <article key={channel.label} className="overflow-hidden rounded-xl border">
+                    <div className="bg-slate-50 px-4 py-3 text-sm font-bold">{channel.label}</div>
+                    <div className="grid grid-cols-9 gap-2 border-b px-4 py-2 text-[11px] font-bold text-muted-foreground">
+                      <span>المرحلة</span><span>الفواتير</span><span>مدين الفواتير</span><span>دائن الفواتير</span>
+                      <span>الحوالات مدين</span><span>الحوالات دائن</span><span>فرق المدين</span><span>فرق الدائن</span><span>الحالة</span>
+                    </div>
+                    <div className="grid grid-cols-9 gap-2 border-b px-4 py-3 text-xs">
+                      <strong>قبل المعالجة</strong>
+                      <span className="font-mono">{fmtNum(channel.beforeInvoiceTotal)} ₪</span>
+                      <span className="font-mono">{fmtNum(channel.beforeInvoiceDebit)} ₪</span>
+                      <span className="font-mono">{fmtNum(channel.beforeInvoiceCredit)} ₪</span>
+                      <span className="font-mono">{fmtNum(channel.beforeTransferDebit)} ₪</span>
+                      <span className="font-mono">{fmtNum(channel.beforeTransferCredit)} ₪</span>
+                      <span className="font-mono">{beforeDebitDifference > 0 ? "+" : ""}{fmtNum(beforeDebitDifference)} ₪</span>
+                      <span className="font-mono">{beforeCreditDifference > 0 ? "+" : ""}{fmtNum(beforeCreditDifference)} ₪</span>
+                      <span>{Math.abs(beforeDebitDifference) < 0.01 && Math.abs(beforeCreditDifference) < 0.01 ? "متطابق" : "غير معالجة"}</span>
+                    </div>
+                    <div className="grid grid-cols-9 gap-2 bg-emerald-50/40 px-4 py-3 text-xs">
+                      <strong>بعد المعالجة</strong>
+                      <span className="font-mono">{fmtNum(channel.invoiceTotal)} ₪</span>
+                      <span className="font-mono">{fmtNum(channel.invoiceDebit)} ₪</span>
+                      <span className="font-mono">{fmtNum(channel.invoiceCredit)} ₪</span>
+                      <span className="font-mono">{fmtNum(channel.transferDebit)} ₪</span>
+                      <span className="font-mono">{fmtNum(channel.transferCredit)} ₪</span>
+                      <span className={`font-mono ${afterDebitDifference > 0 ? "text-red-700" : afterDebitDifference < 0 ? "text-amber-700" : "text-emerald-700"}`}>{afterDebitDifference > 0 ? "+" : ""}{fmtNum(afterDebitDifference)} ₪</span>
+                      <span className={`font-mono ${afterCreditDifference > 0 ? "text-red-700" : afterCreditDifference < 0 ? "text-amber-700" : "text-emerald-700"}`}>{afterCreditDifference > 0 ? "+" : ""}{fmtNum(afterCreditDifference)} ₪</span>
+                      <span>{Math.abs(afterDebitDifference) < 0.01 && Math.abs(afterCreditDifference) < 0.01
+                        ? "متطابق"
+                        : afterDebitDifference > 0.01
+                          ? "فاتورة زيادة"
+                          : afterDebitDifference < -0.01
+                            ? "حوالة زيادة"
+                            : afterCreditDifference > 0.01
+                              ? "فاتورة زيادة"
+                              : "حوالة زيادة"}</span>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+          {reportDetailTab === "credit" && (
+            <div className="overflow-hidden rounded-xl border">
+              <div className="grid grid-cols-5 gap-2 border-b bg-cyan-50 px-4 py-3 text-xs font-bold text-cyan-900">
+                <span>القناة</span>
+                <span>دائن الفواتير</span>
+                <span>دائن الحوالات</span>
+                <span>فرق الدائن</span>
+                <span>الحالة</span>
+              </div>
+              {dashboardChannels.map(channel => (
+                <div key={channel.label} className="grid grid-cols-5 gap-2 border-b px-4 py-3 text-xs last:border-b-0">
+                  <strong>{channel.label}</strong>
+                  <span className="font-mono">{fmtNum(channel.invoiceCredit)} ₪</span>
+                  <span className="font-mono">{fmtNum(channel.transferCredit)} ₪</span>
+                  <span className={`font-mono font-bold ${channel.creditDifference > 0 ? "text-red-700" : channel.creditDifference < 0 ? "text-amber-700" : "text-emerald-700"}`}>
+                    {channel.creditDifference > 0 ? "+" : ""}{fmtNum(channel.creditDifference)} ₪
+                  </span>
+                  <span>{Math.abs(channel.creditDifference) < 0.01 ? "متطابق" : channel.creditDifference > 0 ? "فاتورة زيادة" : "حوالة زيادة"}</span>
+                </div>
+              ))}
+              <div className="grid grid-cols-5 gap-2 bg-slate-50 px-4 py-3 text-xs font-bold">
+                <span>الإجمالي</span>
+                <span className="font-mono">{fmtNum(adjustedExecutiveInvoiceCredit)} ₪</span>
+                <span className="font-mono">{fmtNum(executiveBankCredit)} ₪</span>
+                <span className={`font-mono ${executiveCreditDifference > 0 ? "text-red-700" : executiveCreditDifference < 0 ? "text-amber-700" : "text-emerald-700"}`}>{executiveCreditDifference > 0 ? "+" : ""}{fmtNum(executiveCreditDifference)} ₪</span>
+                <span>فرق الدائن فقط</span>
+              </div>
+            </div>
+          )}
+          {reportDetailTab === "alerts" && (
+            <div className="max-h-80 overflow-auto rounded-xl border">
+              {dashboardAlertIssues.length ? dashboardAlertIssues.map((row, index) => (
+                <div key={`${row.cashier.id}-${row.bank.id}-${index}`} className="grid gap-2 border-b px-4 py-3 text-xs sm:grid-cols-5">
+                  <strong>{row.cashier.name || row.cashier.rawName}</strong><span>الاسم في الحوالة: {row.bank.description}</span><span>الفاتورة: {fmtNum(row.cashier.matchAmount)} ₪</span><span>الحوالة: {fmtNum(row.bank.rawAmount)} ₪</span><span className="font-mono text-amber-700">فرق {fmtNum(Math.abs(row.bank.rawAmount - row.cashier.matchAmount))} ₪</span>
+                  {(() => {
+                    const difference = Math.abs(row.bank.rawAmount - row.cashier.matchAmount);
+                    const alertKey = alertIssueKey(row);
+                    return (
+                      <label className="flex items-center gap-2 text-slate-700 sm:col-span-5">
+                        <input type="checkbox" checked={processedIssueKeys.has(alertKey)} onChange={() => void toggleProcessedIssue(alertKey)} className="h-4 w-4 rounded border-slate-300" />
+                        <span>{difference <= 2.01 ? "خصم/سرقة طفيفة محتملة" : "حالة تستدعي مراجعة"}</span>
+                        {difference <= 2.01 && <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-800">فرق طفيف</span>}
+                        {processedIssueKeys.has(alertKey) && <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                          تمت المعالجة · خصم {fmtNum(Math.max(0, row.cashier.matchAmount - row.bank.rawAmount))} ₪ من الفاتورة
+                        </span>}
+                      </label>
+                    );
+                  })()}
+                </div>
+              )) : <div className="p-8 text-center text-xs text-muted-foreground">لا توجد حالات فرق مبلغ حالياً.</div>}
+            </div>
+          )}
+          {reportDetailTab === "excluded" && (
+            <div className="max-h-96 overflow-auto rounded-xl border">
+              <div className="sticky top-0 grid gap-2 border-b bg-sky-50 px-4 py-3 text-xs sm:grid-cols-4">
+                <strong>حركات التحويل الداخلية بين الحسابات والمحافظ</strong>
+                <span>{internalTransferRows.length} حركة</span>
+                <span className="font-mono font-bold text-sky-800">{fmtNum(internalTransferRows.reduce((sum, row) => sum + (row.rawAmount || Math.abs(row.debit - row.credit)), 0))} ₪ إجماليها</span>
+                <span>استخدم التفعيل لإرجاعها للحوالات</span>
+              </div>
+              {excludedInternalTransferRows.length ? excludedInternalTransferRows.map(row => {
+                const enabled = enabledInternalTransferKeys.has(row.id);
+                return (
+                  <div key={row.id} className="grid gap-2 border-b px-4 py-3 text-xs last:border-b-0 sm:grid-cols-5">
+                    <strong>{row.date || "—"}</strong>
+                    <span className="truncate sm:col-span-2" title={row.description}>{row.description}</span>
+                    <span className={`font-mono font-bold ${enabled ? "text-emerald-700" : "text-slate-500"}`}>{fmtNum(row.amount)} ₪</span>
+                    {enabled ? (
+                      <button type="button" onClick={() => void toggleInternalTransferEnabled(row.id)} className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-100">
+                        إلغاء التفعيل — استبعاد
+                      </button>
+                    ) : (
+                      <button type="button" onClick={() => void toggleInternalTransferEnabled(row.id)} className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-100">
+                        تفعيل — جمع للحوالات
+                      </button>
+                    )}
+                  </div>
+                );
+              }) : <div className="p-8 text-center text-xs text-muted-foreground">لا توجد حركات تحويل داخلي ضمن الفلتر.</div>}
+              <div className="sticky top-0 grid gap-2 border-b bg-amber-50 px-4 py-3 text-xs sm:grid-cols-4">
+                <strong>المستبعدات — مشتريات عمولة تجار</strong>
+                <span>{reportExcludedMerchantRows.length} حركة مستبعدة</span>
+                <span className="font-mono font-bold text-amber-800">{fmtNum(merchantPurchaseTotal)} ₪</span>
+                <span>لا تدخل في الحوالات الواصلة</span>
+              </div>
+              {reportExcludedMerchantRows.length ? reportExcludedMerchantRows.map(row => (
+                <div key={row.id} className="grid gap-2 border-b px-4 py-3 text-xs last:border-b-0 sm:grid-cols-5">
+                  <strong>{row.date || "—"}</strong>
+                  <span>تفويض: {row.authorization || "—"}</span>
+                  <span className="truncate" title={row.description}>{row.description}</span>
+                  <span>{row.accountType || "بنك فلسطين"}</span>
+                  <span className="font-mono font-bold text-amber-800">{fmtNum(row.amount)} ₪</span>
+                </div>
+              )) : <div className="p-8 text-center text-xs text-muted-foreground">لا توجد مشتريات عمولة تجار ضمن الفلتر.</div>}
+            </div>
+          )}
+          {reportDetailTab === "visa" && (
+            <div className="max-h-80 overflow-auto rounded-xl border">
+              <div className="grid gap-2 border-b bg-violet-50/60 px-4 py-3 text-xs sm:grid-cols-5">
+                <strong>ملخص منصة الفيزا</strong>
+                <span>الفواتير: {fmtNum(reportVisaInvoiceTotal)} ₪</span>
+                <span>المؤكد: {fmtNum(reportVisaConfirmedTotal)} ₪</span>
+                <span>السوني كاشير: {fmtNum(reportVisaSonyTotal)} ₪</span>
+                <span>التفويضات: {fmtNum(reportVisaAuthorizationTotal)} ₪</span>
+              </div>
+              <div className="border-b bg-amber-50 px-4 py-3">
+                <div className="grid gap-2 text-xs sm:grid-cols-4">
+                  <strong>المستبعدات — مشتريات عمولة تجار</strong>
+                  <span>{reportExcludedMerchantRows.length} حركة</span>
+                  <span className="font-mono font-bold text-amber-800">{fmtNum(merchantPurchaseTotal)} ₪</span>
+                  <span>غير مدرجة في الحوالات الواصلة</span>
+                </div>
+                {reportExcludedMerchantRows.length > 0 && (
+                  <div className="mt-3 max-h-52 overflow-auto rounded-lg border border-amber-200 bg-white">
+                    {reportExcludedMerchantRows.map(row => (
+                      <div key={row.id} className="grid gap-2 border-b px-3 py-2 text-xs last:border-b-0 sm:grid-cols-5">
+                        <strong>{row.date || "—"}</strong>
+                        <span>تفويض: {row.authorization || "—"}</span>
+                        <span className="truncate" title={row.description}>{row.description}</span>
+                        <span>{row.accountType || "بنك فلسطين"}</span>
+                        <span className="font-mono font-bold text-amber-800">{fmtNum(row.amount)} ₪</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+              {pendingMerchantAuthorizations.filter(row => inReportDateRange(row.date)).length > 0 && (
+                <div className="grid gap-2 border-b bg-amber-50 px-4 py-3 text-xs sm:grid-cols-3">
+                  <strong>مشتريات عمولة تجار</strong>
+                  <span>{pendingMerchantAuthorizations.filter(row => inReportDateRange(row.date)).length} تفويض معلّق</span>
+                  <span className="font-mono font-bold text-amber-800">{fmtNum(reportPendingMerchantTotal)} ₪ مستبعدة من التحصيل</span>
+                </div>
+              )}
+              {reportVisaInvoices.length ? reportVisaInvoices.map(invoice => (
+                <div key={invoice.id} className="grid gap-2 border-b px-4 py-3 text-xs sm:grid-cols-5">
+                  <strong>{invoice.customer || `فاتورة ${invoice.number}`}</strong>
+                  <span>رقم الفاتورة: {invoice.number || "—"}</span>
+                  <span>التاريخ: {invoice.date || "—"}</span>
+                  <span>الكارد: {invoice.card || "—"}</span>
+                  <span className="font-mono text-violet-700">{fmtNum(invoice.amount)} ₪</span>
+                </div>
+              )) : <div className="p-8 text-center text-xs text-muted-foreground">لا توجد فواتير فيزا محفوظة لمنصة الفيزا ضمن الفلتر.</div>}
+            </div>
+          )}
+          {reportDetailTab === "mahmoudWallet" && (
+            <div className="overflow-hidden rounded-xl border border-fuchsia-200">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b bg-fuchsia-50 px-4 py-3">
+                <div>
+                  <h3 className="text-sm font-bold text-fuchsia-950">فواتير محفظة محمود</h3>
+                  <p className="mt-1 text-[11px] text-fuchsia-800">
+                    تُستبعد من إجمالي القناة المسجلة عليها وتظهر هنا منفصلة · الفترة: {reportDateFrom || reportDateTo ? `${reportDateFrom || "البداية"} — ${reportDateTo || "اليوم"}` : "كل التواريخ"}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMahmoudWalletTransferDraft(mahmoudWalletTransferAmounts[mahmoudWalletTransferPeriodKey]?.toString() ?? "");
+                    setMahmoudWalletTransferError("");
+                    setMahmoudWalletTransferEditorOpen(value => !value);
+                  }}
+                  className="rounded-lg border border-fuchsia-300 bg-white px-3 py-2 text-xs font-bold text-fuchsia-800 hover:bg-fuchsia-100"
+                >
+                  {mahmoudWalletTransferEditorOpen ? "إغلاق إدخال الحوالات" : "إدخال إجمالي الحوالات"}
+                </button>
+              </div>
+              <div className="grid gap-2 border-b bg-white p-3 sm:grid-cols-3">
+                <div className="rounded-lg bg-slate-50 p-3">
+                  <div className="text-[11px] text-muted-foreground">إجمالي الفواتير</div>
+                  <strong className="mt-1 block font-mono text-lg text-fuchsia-800">{fmtNum(mahmoudWalletInvoiceTotal)} ₪</strong>
+                  <span className="mt-1 block text-[10px] text-muted-foreground">مدين {fmtNum(mahmoudWalletInvoiceDebit)} · دائن {fmtNum(mahmoudWalletInvoiceCredit)}</span>
+                </div>
+                <div className="rounded-lg bg-slate-50 p-3">
+                  <div className="text-[11px] text-muted-foreground">الحوالات الواصل والمثبت</div>
+                  <strong className="mt-1 block font-mono text-lg text-emerald-700">{fmtNum(mahmoudWalletConfirmedTotal)} ₪</strong>
+                </div>
+                <div className="rounded-lg bg-slate-50 p-3">
+                  <div className="text-[11px] text-muted-foreground">الفرق</div>
+                  <strong className={`mt-1 block font-mono text-lg ${mahmoudWalletDifference > 0.01 ? "text-red-700" : mahmoudWalletDifference < -0.01 ? "text-amber-700" : "text-emerald-700"}`}>
+                    {mahmoudWalletDifference > 0 ? "+" : ""}{fmtNum(mahmoudWalletDifference)} ₪
+                  </strong>
+                </div>
+              </div>
+              {mahmoudWalletTransferEditorOpen && (
+                <div className="grid gap-3 border-b bg-fuchsia-50/50 p-4 sm:grid-cols-[1fr_auto_auto] sm:items-end">
+                  <label className="text-xs font-semibold text-slate-700">
+                    إجمالي الحوالات الواصل والمثبت لهذه الفترة
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={mahmoudWalletTransferDraft}
+                      onChange={event => {
+                        setMahmoudWalletTransferDraft(event.target.value);
+                        setMahmoudWalletTransferError("");
+                      }}
+                      className="mt-1.5 w-full rounded-lg border border-fuchsia-200 bg-white px-3 py-2 font-mono text-sm"
+                      aria-label="إجمالي الحوالات الواصل والمثبت لمحفظة محمود"
+                    />
+                  </label>
+                  <button type="button" onClick={() => void saveMahmoudWalletTransferTotal()} className="rounded-lg bg-fuchsia-700 px-4 py-2 text-xs font-bold text-white hover:bg-fuchsia-800">
+                    حفظ الإجمالي
+                  </button>
+                  <button type="button" onClick={() => { setMahmoudWalletTransferEditorOpen(false); setMahmoudWalletTransferError(""); }} className="rounded-lg border bg-white px-4 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-50">
+                    إلغاء
+                  </button>
+                  {mahmoudWalletTransferError && <p role="alert" className="text-xs font-semibold text-red-700 sm:col-span-3">{mahmoudWalletTransferError}</p>}
+                </div>
+              )}
+              <div className="grid grid-cols-2 gap-2 border-b bg-slate-50 px-4 py-3 text-[11px] font-bold text-slate-700 sm:grid-cols-6">
+                <span>الزبون</span><span>رقم الفاتورة / القيد</span><span>التاريخ</span><span>القناة المسجلة</span><span>نوع الحركة</span><span>المبلغ</span>
+              </div>
+              {filteredMahmoudWalletInvoices.length ? filteredMahmoudWalletInvoices.map((row, index) => (
+                <div key={`${transactionKey(row)}-${index}`} className="grid grid-cols-2 gap-2 border-b px-4 py-3 text-xs last:border-b-0 sm:grid-cols-6">
+                  <strong>{row.name || row.rawName || "—"}</strong>
+                  <span>{row.invoiceNumber || row.ref || "—"}</span>
+                  <span>{row.date || "—"}</span>
+                  <span>{row.accountType || "قناة غير محددة"}</span>
+                  <span>{row.type || "—"}</span>
+                  <strong className="font-mono text-fuchsia-800">{fmtNum(row.matchAmount)} ₪</strong>
+                </div>
+              )) : <div className="p-8 text-center text-xs text-muted-foreground">لا توجد فواتير محفظة محمود ضمن الفترة المحددة.</div>}
+            </div>
+          )}
+        </section>
+        {debitDifferenceDetail && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="debit-difference-title"
+            className="fixed inset-0 z-[130] flex items-center justify-center overflow-y-auto bg-slate-950/60 p-3 sm:p-5"
+            onMouseDown={event => {
+              if (event.target === event.currentTarget) setDebitDifferenceDetail(null);
+            }}
+          >
+            <section className="my-auto flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-3xl bg-white shadow-2xl" dir="rtl">
+              <header className="flex items-start justify-between gap-4 border-b p-5">
+                <div>
+                  <h2 id="debit-difference-title" className="text-xl font-extrabold text-slate-900">تفصيل فرق المدين — {debitDifferenceDetail}</h2>
+                  <p className="mt-1 text-sm text-slate-500">الفواتير والحوالات التي سببت الفرق.</p>
+                </div>
+                <button type="button" onClick={() => setDebitDifferenceDetail(null)} aria-label="إغلاق" className="rounded-lg p-2 text-slate-500 hover:bg-slate-100"><X className="h-5 w-5" /></button>
+              </header>
+              <div className="flex gap-2 border-b bg-slate-50 px-4 pt-3" dir="rtl">
+                <button type="button" onClick={() => setDebitDifferenceView("before")} className={`px-4 py-2.5 text-xs font-bold ${debitDifferenceView === "before" ? "border-b-2 border-orange-600 text-orange-700" : "text-slate-500 hover:text-slate-800"}`}>
+                  قبل المعالجة
+                </button>
+                <button type="button" onClick={() => setDebitDifferenceView("after")} className={`px-4 py-2.5 text-xs font-bold ${debitDifferenceView === "after" ? "border-b-2 border-emerald-600 text-emerald-700" : "text-slate-500 hover:text-slate-800"}`}>
+                  بعد المعالجة
+                </button>
+              </div>
+              {(() => {
+                const selectedChannels = debitDifferenceDetail === "الإجمالي"
+                  ? dashboardChannels
+                  : dashboardChannels.filter(channel => channel.label === debitDifferenceDetail);
+                const allMissingRows = dashboardMissingTransfers.filter(row =>
+                  selectedChannels.some(channel => channel.matcher(row.cashier))
+                );
+                const allExtraRows = dashboardExtraTransfers.filter(row =>
+                  selectedChannels.some(channel => channel.matcher(row.bank))
+                );
+                const allAlertRows = dashboardAlertIssues.filter(row =>
+                  selectedChannels.some(channel => channel.matcher(row.cashier) || channel.matcher(row.bank))
+                );
+                const allCrossRows = crossChannelPairs.filter(pair =>
+                  selectedChannels.some(channel => channel.matcher(pair.missing.cashier) || channel.matcher(pair.extra.bank))
+                );
+                const missingRows = debitDifferenceView === "before"
+                  ? allMissingRows
+                  : allMissingRows.filter(row =>
+                    !invoiceResolutionReducesTotal(row.cashier)
+                    && !processedIssueKeys.has(issueKey("missing", row.cashier.id))
+                    && !processedCrossMissingIds.has(`${row.cashier._fileSessionId ?? 0}:${row.cashier.id}`)
+                  );
+                const extraRows = debitDifferenceView === "before"
+                  ? allExtraRows
+                  : allExtraRows.filter(row =>
+                    !processedIssueKeys.has(issueKey("extra", row.bank.id))
+                    && !processedCrossChannelTransfers.some(pair =>
+                      `${pair.extra.bank._fileSessionId ?? 0}:${pair.extra.bank.id}` === `${row.bank._fileSessionId ?? 0}:${row.bank.id}`
+                    )
+                  );
+                const alertRows = debitDifferenceView === "before"
+                  ? allAlertRows
+                  : allAlertRows.filter(row => !processedIssueKeys.has(alertIssueKey(row)));
+                const crossRows = debitDifferenceView === "before"
+                  ? allCrossRows
+                  : allCrossRows.filter(pair => !pair.processed);
+                const selectedInvoiceDebit = selectedChannels.reduce((sum, channel) =>
+                  sum + (debitDifferenceView === "before" ? channel.beforeInvoiceDebit : channel.invoiceDebit), 0
+                );
+                const selectedTransferDebit = selectedChannels.reduce((sum, channel) =>
+                  sum + (debitDifferenceView === "before" ? channel.beforeTransferDebit : channel.transferDebit), 0
+                );
+                const selectedDifference = selectedInvoiceDebit - selectedTransferDebit;
+                const contributingInvoices = debitDifferenceView === "after"
+                  ? selectedChannels.flatMap(channel => filteredCashierRows
+                    .filter(channel.matcher)
+                    .filter(row => Math.abs(row.debit) >= 0.01)
+                    .map(row => {
+                      const match = filteredResults.find(result =>
+                        "cashier" in result && transactionKey(result.cashier) === transactionKey(row)
+                      )
+                      const resolution = invoiceResolutionFor(row)
+                      return {
+                        row,
+                        status: resolution?.action
+                          ? invoiceResolutionStatus(row)
+                          : match?.type === "saved"
+                            ? "مطابقة محفوظة"
+                            : match?.type === "pending"
+                              ? "مطابقة معلّقة"
+                              : match?.type === "unmatchedCashier"
+                                ? "غير مطابقة"
+                                : "محتسبة ضمن الإجمالي",
+                      }
+                    }))
+                  : [];
+                const contributingTransfers = debitDifferenceView === "after"
+                  ? selectedChannels.flatMap(channel => collectionBankRows
+                    .filter(channel.matcher)
+                    .filter(row => Math.abs(row.debit) >= 0.01)
+                    .map(row => {
+                      const match = filteredResults.find(result =>
+                        "bank" in result && transactionKey(result.bank) === transactionKey(row)
+                      )
+                      return {
+                        row,
+                        status: match?.type === "saved"
+                          ? "مطابقة محفوظة"
+                          : match?.type === "pending"
+                            ? "مطابقة معلّقة"
+                            : match?.type === "unmatchedBank"
+                              ? "غير مطابقة"
+                              : "محتسبة ضمن الإجمالي",
+                      }
+                    }))
+                  : [];
+                const sourceInvoiceDebit = contributingInvoices.reduce((sum, item) => sum + Math.abs(item.row.debit), 0);
+                const invoiceDebitAdjustment = selectedInvoiceDebit - sourceInvoiceDebit;
+                const sourceTransferDebit = contributingTransfers.reduce((sum, item) => sum + Math.abs(item.row.debit), 0);
+                const transferDebitAdjustment = selectedTransferDebit - sourceTransferDebit;
+                const missingDebitTotal = missingRows.reduce((sum, row) => sum + Math.abs(row.cashier.debit), 0);
+                const extraDebitTotal = extraRows.reduce((sum, row) => sum + Math.abs(row.bank.debit), 0);
+                const alertInvoiceTotal = alertRows.reduce((sum, row) => sum + row.cashier.matchAmount, 0);
+                const alertTransferTotal = alertRows.reduce((sum, row) => sum + row.bank.rawAmount, 0);
+                const alertDifferenceTotal = alertRows.reduce((sum, row) =>
+                  sum + row.cashier.matchAmount - row.bank.rawAmount
+                , 0);
+                const crossInvoiceTotal = crossRows.reduce((sum, pair) =>
+                  sum + pair.missing.cashier.matchAmount, 0
+                );
+                return (
+                  <div className="overflow-y-auto p-4 sm:p-6">
+                    <div className="mb-4 grid gap-3 sm:grid-cols-3">
+                      <div className="rounded-xl border border-red-100 bg-red-50/60 p-4">
+                        <div className="text-xs text-slate-500">مدين الفواتير</div>
+                        <div className="mt-2 font-mono text-lg font-bold text-red-700">{fmtNum(selectedInvoiceDebit)} ₪</div>
+                      </div>
+                      <div className="rounded-xl border border-amber-100 bg-amber-50/60 p-4">
+                        <div className="text-xs text-slate-500">مدين الحوالات</div>
+                        <div className="mt-2 font-mono text-lg font-bold text-amber-700">{fmtNum(selectedTransferDebit)} ₪</div>
+                      </div>
+                      <div className="rounded-xl border border-orange-100 bg-orange-50 p-4">
+                        <div className="text-xs text-slate-500">فرق المدين</div>
+                        <div className={`mt-2 font-mono text-lg font-bold ${selectedDifference > 0 ? "text-red-700" : selectedDifference < 0 ? "text-amber-700" : "text-emerald-700"}`}>
+                          {selectedDifference > 0 ? "+" : ""}{fmtNum(selectedDifference)} ₪
+                          <span className="mr-2 text-xs">{selectedDifference > 0 ? "فاتورة زيادة" : selectedDifference < 0 ? "حوالة زيادة" : "متطابق"}</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="mb-3 overflow-hidden rounded-xl border border-slate-200">
+                      <div className="border-b bg-slate-900 px-4 py-3 text-sm font-bold text-white">تسوية مبلغ الفرق — نقطة بنقطة</div>
+                      <div className="space-y-2 p-4 text-xs">
+                        <div className="flex items-center justify-between gap-3 rounded-lg bg-red-50 px-3 py-2">
+                          <span>1. إجمالي مدين الفواتير المعتمد بعد المعالجات</span>
+                          <strong className="font-mono text-red-700">+{fmtNum(selectedInvoiceDebit)} ₪</strong>
+                        </div>
+                        <div className="flex items-center justify-between gap-3 rounded-lg bg-amber-50 px-3 py-2">
+                          <span>2. إجمالي مدين الحوالات المطابق</span>
+                          <strong className="font-mono text-amber-700">−{fmtNum(selectedTransferDebit)} ₪</strong>
+                        </div>
+                        <div className="flex items-center justify-between gap-3 rounded-lg bg-slate-50 px-3 py-2">
+                          <span>3. النتيجة الحسابية للصندوقين</span>
+                          <strong className={`font-mono ${selectedDifference >= 0 ? "text-red-700" : "text-amber-700"}`}>{selectedDifference >= 0 ? "+" : ""}{fmtNum(selectedDifference)} ₪</strong>
+                        </div>
+                        <div className="mt-3 border-t border-slate-200 pt-3">
+                          <div className="mb-2 font-bold text-slate-700">تفكيك الحركات الظاهرة داخل الفرق:</div>
+                          <div className="grid gap-2 sm:grid-cols-2">
+                            <div className="rounded-lg border border-red-100 p-3">
+                              <span className="text-slate-500">فواتير بلا حوالات مطابقة</span>
+                              <strong className="mt-1 block font-mono text-base text-red-700">+{fmtNum(missingDebitTotal)} ₪</strong>
+                              <span className="mt-1 block text-[11px] text-slate-500">{missingRows.length} فاتورة · مدين الفواتير فقط</span>
+                            </div>
+                            <div className="rounded-lg border border-amber-100 p-3">
+                              <span className="text-slate-500">حوالات بلا فواتير مطابقة</span>
+                              <strong className="mt-1 block font-mono text-base text-amber-700">+{fmtNum(extraDebitTotal)} ₪</strong>
+                              <span className="mt-1 block text-[11px] text-slate-500">{extraRows.length} حوالة · مدين الحوالات فقط</span>
+                            </div>
+                            <div className="rounded-lg border border-indigo-100 p-3">
+                              <span className="text-slate-500">اختلافات القنوات المتقاطعة</span>
+                              <strong className="mt-1 block font-mono text-base text-indigo-700">{fmtNum(crossInvoiceTotal)} ₪</strong>
+                              <span className="mt-1 block text-[11px] text-slate-500">{crossRows.length} حالة · تُرحّل من وإلى القنوات</span>
+                            </div>
+                            <div className="rounded-lg border border-orange-100 p-3">
+                              <span className="text-slate-500">المشاكل المسجلة والمبالغ المختلفة</span>
+                              <strong className="mt-1 block font-mono text-base text-orange-700">{fmtNum(alertDifferenceTotal)} ₪</strong>
+                              <span className="mt-1 block text-[11px] text-slate-500">
+                                {alertRows.length} حالة · الفواتير {fmtNum(alertInvoiceTotal)} − الحوالات {fmtNum(alertTransferTotal)}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="mb-3 rounded-xl border border-red-100">
+                      <div className="border-b bg-red-50 px-4 py-3 text-sm font-bold text-red-900">الفواتير بلا حوالات مطابقة</div>
+                      {missingRows.length ? missingRows.map((row, index) => (
+                        <button type="button" key={`${row.cashier.id}-${index}`} onClick={() => openInvoiceAction(row.cashier)} className="grid w-full grid-cols-2 gap-2 border-b px-4 py-3 text-right text-xs last:border-b-0 hover:bg-red-50/40 sm:grid-cols-5">
+                          <strong className="text-blue-800">{row.cashier.name || row.cashier.rawName}</strong>
+                          <span>التاريخ: {row.cashier.date || "—"}</span>
+                          <span>القيد: {row.cashier.ref || "—"}</span>
+                          <span>رقم الفاتورة: {row.cashier.invoiceNumber || "—"}</span>
+                          <span className="font-mono font-bold text-red-700">{fmtNum(Math.abs(row.cashier.debit))} ₪ مدين</span>
+                        </button>
+                      )) : <div className="p-5 text-center text-xs text-slate-500">لا توجد فواتير مدين غير مطابقة ضمن الاختيار.</div>}
+                    </div>
+
+                    <div className="mb-3 rounded-xl border border-amber-100">
+                      <div className="border-b bg-amber-50 px-4 py-3 text-sm font-bold text-amber-900">الحوالات بلا فواتير مطابقة</div>
+                      {extraRows.length ? extraRows.map((row, index) => (
+                        <div key={`${row.bank.id}-${index}`} className="grid grid-cols-2 gap-2 border-b px-4 py-3 text-xs last:border-b-0 sm:grid-cols-5">
+                          <strong>{row.bank.description}</strong>
+                          <span>التاريخ: {row.bank.date || "—"}</span>
+                          <span>المرجع: {row.bank.ref || "—"}</span>
+                          <span>القناة: {row.bank.accountType || "—"}</span>
+                          <span className="font-mono font-bold text-amber-700">{fmtNum(Math.abs(row.bank.debit))} ₪ مدين</span>
+                        </div>
+                      )) : <div className="p-5 text-center text-xs text-slate-500">لا توجد حوالات مدين غير مطابقة ضمن الاختيار.</div>}
+                    </div>
+
+                    {debitDifferenceView === "after" && (
+                      <div className="mb-3 overflow-hidden rounded-xl border border-slate-200">
+                        <div className="border-b bg-slate-900 px-4 py-3 text-sm font-bold text-white">
+                          مصادر الإجمالي بعد المعالجة — الحركات المطابقة وغير المطابقة
+                        </div>
+                        <p className="border-b bg-blue-50 px-4 py-3 text-xs leading-5 text-blue-900">
+                          الفرق كبير مع عدم وجود حركات منفردة غير مطابقة؛ لذلك نعرض هنا كل حركة مدين داخلة في الإجماليات، مع حالة مطابقتها، حتى يظهر مصدر المبلغ بدل قائمة فارغة.
+                        </p>
+                        <div className="grid gap-3 p-3 lg:grid-cols-2">
+                          <section className="overflow-hidden rounded-lg border border-red-100">
+                            <header className="flex items-center justify-between gap-2 border-b bg-red-50 px-3 py-2 text-xs font-bold text-red-900">
+                              <span>حركات مدين الفواتير</span>
+                              <span className="font-mono">{contributingInvoices.length} حركة · {fmtNum(sourceInvoiceDebit)} ₪</span>
+                            </header>
+                            <div className="max-h-72 overflow-auto">
+                              {contributingInvoices.map(({ row, status }, index) => (
+                                <div key={`${transactionKey(row)}-${index}`} className="grid grid-cols-2 gap-1 border-b px-3 py-2 text-[11px] last:border-b-0 sm:grid-cols-3">
+                                  <strong>{row.name || row.rawName}</strong>
+                                  <span>{row.date || "بلا تاريخ"} · قيد {row.ref || "—"}</span>
+                                  <span className="font-mono font-bold text-red-700">{fmtNum(Math.abs(row.debit))} ₪</span>
+                                  <span className="text-slate-500">{row.accountType || "قناة غير محددة"}</span>
+                                  <span className="col-span-2 text-blue-700 sm:col-span-2">{status}</span>
+                                </div>
+                              ))}
+                              {!contributingInvoices.length && <div className="p-4 text-center text-xs text-slate-500">لا توجد حركات فاتورة مدين داخلة في هذا الإجمالي.</div>}
+                            </div>
+                            <div className="border-t bg-slate-50 px-3 py-2 text-xs">
+                              <span>تعديل المعالجة/ترحيل القنوات: </span>
+                              <strong className="font-mono">{invoiceDebitAdjustment >= 0 ? "+" : "−"}{fmtNum(Math.abs(invoiceDebitAdjustment))} ₪</strong>
+                              <span className="mx-1">→ إجمالي الفواتير </span>
+                              <strong className="font-mono text-red-700">{fmtNum(selectedInvoiceDebit)} ₪</strong>
+                            </div>
+                          </section>
+
+                          <section className="overflow-hidden rounded-lg border border-amber-100">
+                            <header className="flex items-center justify-between gap-2 border-b bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900">
+                              <span>حركات مدين الحوالات</span>
+                              <span className="font-mono">{contributingTransfers.length} حركة · {fmtNum(sourceTransferDebit)} ₪</span>
+                            </header>
+                            <div className="max-h-72 overflow-auto">
+                              {contributingTransfers.map(({ row, status }, index) => (
+                                <div key={`${transactionKey(row)}-${index}`} className="grid grid-cols-2 gap-1 border-b px-3 py-2 text-[11px] last:border-b-0 sm:grid-cols-3">
+                                  <strong>{row.description || "حوالة بلا بيان"}</strong>
+                                  <span>{row.date || "بلا تاريخ"} · مرجع {row.ref || "—"}</span>
+                                  <span className="font-mono font-bold text-amber-700">{fmtNum(Math.abs(row.debit))} ₪</span>
+                                  <span className="text-slate-500">{row.accountType || "قناة غير محددة"}</span>
+                                  <span className="col-span-2 text-blue-700 sm:col-span-2">{status}</span>
+                                </div>
+                              ))}
+                              {!contributingTransfers.length && <div className="p-4 text-center text-xs text-slate-500">لا توجد حركات حوالة مدين داخلة في هذا الإجمالي.</div>}
+                            </div>
+                            <div className="border-t bg-slate-50 px-3 py-2 text-xs">
+                              <span>تعديل المعالجة: </span>
+                              <strong className="font-mono">{transferDebitAdjustment >= 0 ? "+" : "−"}{fmtNum(Math.abs(transferDebitAdjustment))} ₪</strong>
+                              <span className="mx-1">→ إجمالي الحوالات </span>
+                              <strong className="font-mono text-amber-700">{fmtNum(selectedTransferDebit)} ₪</strong>
+                            </div>
+                          </section>
+                        </div>
+                        <div className="border-t bg-orange-50 px-4 py-3 text-xs font-bold text-orange-950">
+                          {fmtNum(selectedInvoiceDebit)} ₪ فواتير − {fmtNum(selectedTransferDebit)} ₪ حوالات = {selectedDifference > 0 ? "+" : ""}{fmtNum(selectedDifference)} ₪ فرق المدين.
+                          <span className="mt-1 block font-normal">إذا كان الفرق ناتجًا من حركات مطابقة ظاهريًا، فستظهر حالتها هنا؛ ليست كل حركة في القائمة زيادة منفردة.</span>
+                        </div>
+                      </div>
+                    )}
+
+                    {crossRows.length > 0 && (
+                      <div className="rounded-xl border border-indigo-100">
+                        <div className="border-b bg-indigo-50 px-4 py-3 text-sm font-bold text-indigo-900">اختلافات القنوات المتقاطعة</div>
+                        {crossRows.map((pair, index) => (
+                          <div key={`${pair.missing.cashier.id}-${pair.extra.bank.id}-${index}`} className="grid grid-cols-2 gap-2 border-b px-4 py-3 text-xs last:border-b-0 sm:grid-cols-4">
+                            <strong className="text-red-700">{pair.missing.cashier.accountType || "مصدر غير محدد"}</strong>
+                            <strong className="text-emerald-700">{pair.extra.bank.accountType || "وجهة غير محددة"}</strong>
+                            <span>الفاتورة: {fmtNum(pair.missing.cashier.matchAmount)} ₪</span>
+                            <span>الحوالة: {pair.extra.bank.ref || pair.extra.bank.description}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+            </section>
+          </div>
+        )}
+        {activeInvoiceForAction && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="invoice-action-title"
+            className="fixed inset-0 z-[120] flex items-center justify-center overflow-y-auto bg-slate-950/60 p-3 sm:p-5"
+            onMouseDown={event => {
+              if (event.target === event.currentTarget) {
+                setActiveInvoiceForAction(null);
+                setInvoiceActionMode(null);
+                setInvoiceActionError("");
+              }
+            }}
+          >
+            <section className="my-auto max-h-[92vh] w-full max-w-2xl overflow-y-auto rounded-2xl border bg-white p-5 shadow-2xl">
+              <header className="mb-4 flex items-start justify-between gap-3 border-b pb-4">
+                <div>
+                  <h2 id="invoice-action-title" className="text-lg font-bold">اختيار إجراء معالجة الفاتورة</h2>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {activeInvoiceForAction.name || activeInvoiceForAction.rawName} · قيد {activeInvoiceForAction.ref || "—"}
+                  </p>
+                  <p className="mt-1 text-xs font-semibold text-slate-700">
+                    {fmtNum(applyInvoiceResolution(activeInvoiceForAction).matchAmount)} ₪ · {applyInvoiceResolution(activeInvoiceForAction).date || "بلا تاريخ"} · {applyInvoiceResolution(activeInvoiceForAction).accountType || "قناة غير محددة"}
+                  </p>
+                </div>
+                <button type="button" aria-label="إغلاق" onClick={() => {
+                  setActiveInvoiceForAction(null);
+                  setInvoiceActionMode(null);
+                  setInvoiceActionError("");
+                }} className="rounded-lg p-2 text-slate-500 hover:bg-slate-100">
+                  <X className="h-4 w-4" />
+                </button>
+              </header>
+              <div className="grid gap-2 sm:grid-cols-2">
+                {([
+                  ["deduct", "خصم من الإجمالي", "استبعاد مبلغ الفاتورة من إجمالي يوم تسجيلها، مع إبقائها في التقرير."],
+                  ["delete", "حذف من الإجماليات", "استبعادها كمحذوفة مع الاحتفاظ بسجلها للتدقيق."],
+                  ["edit", "تعديل الفاتورة", "تعديل المبلغ والتاريخ والقناة، وتحديث إجماليات التقرير."],
+                  ["received", "تأكيد أنها واصلة", "اربطها بحركة واردة موجودة؛ لا نكرر التحصيل، وتبقى على تاريخ الحوالة."],
+                ] as const).map(([action, label, description]) => (
+                  <button
+                    key={action}
+                    type="button"
+                    onClick={() => {
+                      setInvoiceActionMode(action);
+                      setInvoiceActionError("");
+                    }}
+                    className={`rounded-xl border p-3 text-right transition ${invoiceActionMode === action ? "border-blue-500 bg-blue-50 ring-2 ring-blue-100" : "border-slate-200 hover:border-blue-300 hover:bg-slate-50"}`}
+                  >
+                    <strong className="block text-sm">{label}</strong>
+                    <span className="mt-1 block text-xs leading-5 text-muted-foreground">{description}</span>
+                  </button>
+                ))}
+              </div>
+              {invoiceActionMode === "edit" && (
+                <div className="mt-4 grid gap-3 rounded-xl border bg-slate-50 p-4 sm:grid-cols-3">
+                  <label className="text-xs font-semibold">المبلغ
+                    <input type="number" min="0.01" step="0.01" value={invoiceActionDraft.amount} onChange={event => setInvoiceActionDraft(current => ({ ...current, amount: event.target.value }))} className="mt-1 w-full rounded-lg border bg-white px-3 py-2 font-mono" />
+                  </label>
+                  <label className="text-xs font-semibold">التاريخ
+                    <input type="date" value={invoiceActionDraft.date} onChange={event => setInvoiceActionDraft(current => ({ ...current, date: event.target.value }))} className="mt-1 w-full rounded-lg border bg-white px-3 py-2" />
+                  </label>
+                  <label className="text-xs font-semibold">القناة
+                    <select value={invoiceActionDraft.accountType} onChange={event => setInvoiceActionDraft(current => ({ ...current, accountType: event.target.value }))} className="mt-1 w-full rounded-lg border bg-white px-3 py-2">
+                      <option value="">اختر القناة</option>
+                      {Array.from(new Set([...cashier, ...sourceCashierRows, ...sourceBankRows].map(row => row.accountType).filter(Boolean))).map(accountType => (
+                        <option key={accountType} value={accountType}>{accountType}</option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              )}
+              {invoiceActionMode === "received" && (
+                <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50/50 p-4">
+                  <p className="mb-3 text-xs leading-5 text-emerald-950">
+                    اختر حركة واردة من كشف البنك بنفس المبلغ. ستُحتسب في يوم وصولها الأصلي، وتُخصم الفاتورة من يوم تسجيلها؛ لن تُضاف الحوالة مرتين.
+                  </p>
+                  <div className="max-h-56 space-y-2 overflow-y-auto">
+                    {receiptCandidates.length ? receiptCandidates.map(bankRow => (
+                      <label key={transactionKey(bankRow)} className={`flex cursor-pointer items-start gap-3 rounded-lg border p-3 ${selectedReceiptBankKey === transactionKey(bankRow) ? "border-emerald-500 bg-white" : "border-emerald-100 bg-white/70"}`}>
+                        <input type="radio" name="receipt-bank-row" checked={selectedReceiptBankKey === transactionKey(bankRow)} onChange={() => setSelectedReceiptBankKey(transactionKey(bankRow))} className="mt-1" />
+                        <span className="min-w-0 flex-1">
+                          <span className="flex flex-wrap justify-between gap-2 text-xs font-bold">
+                            <span>{bankRow.date || "بلا تاريخ"} · {bankRow.accountType || "قناة غير محددة"}</span>
+                            <span className="font-mono">{fmtNum(bankRow.rawAmount)} ₪</span>
+                          </span>
+                          <span className="mt-1 block truncate text-xs text-slate-600">{bankRow.description}</span>
+                          <span className="mt-1 block text-[11px] text-slate-500">المرجع: {bankRow.ref || "—"}</span>
+                        </span>
+                      </label>
+                    )) : (
+                      <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                        لا توجد حركة واردة غير مرتبطة بهذا المبلغ في الكشوف المحمّلة. لم نضف تحصيلاً يدويًا حتى لا يتكرر المبلغ.
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+              {invoiceActionError && <p role="alert" className="mt-3 rounded-lg border border-red-200 bg-red-50 p-3 text-xs font-semibold text-red-800">{invoiceActionError}</p>}
+              <footer className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t pt-4">
+                {activeInvoiceForAction && invoiceResolutionFor(activeInvoiceForAction) ? (
+                  <button type="button" onClick={() => void persistInvoiceResolution(activeInvoiceForAction, null)} className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-bold text-red-800 hover:bg-red-100">
+                    إلغاء الإجراء الحالي
+                  </button>
+                ) : <span />}
+                <div className="flex gap-2">
+                  <button type="button" onClick={() => {
+                    setActiveInvoiceForAction(null);
+                    setInvoiceActionMode(null);
+                    setInvoiceActionError("");
+                  }} className="rounded-lg border px-4 py-2 text-xs font-bold hover:bg-slate-50">إلغاء</button>
+                  {invoiceActionMode && (
+                    <button type="button" disabled={invoiceActionMode === "received" && !receiptCandidates.some(row => transactionKey(row) === selectedReceiptBankKey)} onClick={() => void confirmInvoiceAction()} className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-bold text-white hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-50">
+                      {invoiceActionMode === "deduct" ? "اعتماد الخصم" : invoiceActionMode === "delete" ? "تأكيد الاستبعاد" : invoiceActionMode === "edit" ? "حفظ التعديل" : "تأكيد الوصول وربط الحوالة"}
+                    </button>
+                  )}
+                </div>
+              </footer>
+            </section>
+          </div>
+        )}
         {!bank.length && !cashier.length && !clearingGroups.length && !stageAInvoices.length && !stageADatabaseSummary.databaseInvoiceCount ? (
           <div className="rounded-2xl border border-dashed bg-card p-12 text-center">
             <BarChart3 className="mx-auto mb-4 h-10 w-10 text-muted-foreground/50" />
@@ -3976,8 +6191,27 @@ function PlatformLoading({ message = "جارٍ تحميل منصة الملفا�
   </div>;
 }
 
-export default function App({ initialPage = "recon2", onSafeActivities, onNavigateToAppSection }: { initialPage?: PageId; onSafeActivities?: (activities: string[]) => void; onNavigateToAppSection?: (section: ViewId) => void } = {}) {
+export default function App({ initialPage = "recon2", username = "", onSafeActivities, onNavigateToAppSection, onActivePageChange, homeDesign = "classic" }: { initialPage?: PageId; username?: string; onSafeActivities?: (activities: string[]) => void; onNavigateToAppSection?: (section: ViewId) => void; onActivePageChange?: (section: ViewId) => void; homeDesign?: DashboardDesign } = {}) {
   const [page, setPage] = useState<PageId>(initialPage);
+  const [crossChannelTransfers, setCrossChannelTransfers] = useState<CrossChannelTransfer[]>([]);
+  useEffect(() => {
+    if (page !== initialPage) onActivePageChange?.(PAGE_VIEW[page]);
+  }, [page, initialPage, onActivePageChange]);
+  useEffect(() => {
+    let active = true;
+    const key = `taswiyah_cross_channel_transfers:${username.normalize("NFKC").trim().toLocaleLowerCase("en-US")}`;
+    void (async () => {
+      try {
+        const stored = centralStorageEnabled
+          ? await centralStorageGet<CrossChannelTransfer[]>(key)
+          : JSON.parse(localStorage.getItem(key) || "[]");
+        if (active && Array.isArray(stored)) setCrossChannelTransfers(stored);
+      } catch (error) {
+        console.error("تعذر تحميل ترحيلات اختلاف القنوات:", error);
+      }
+    })();
+    return () => { active = false; };
+  }, [username]);
   const [sessionLoaded, setSessionLoaded] = useState(false);
   useGlobalLoading(!sessionLoaded, "جاري استعادة بيانات المطابقة...");
   const [showDeleteMenu, setShowDeleteMenu] = useState(false);
@@ -4052,6 +6286,8 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
   const [loading, setLoading] = useState(false);
   useGlobalLoading(loading, "جاري تنفيذ المطابقة...");
   const [activeFileImports, setActiveFileImports] = useState(0);
+  const [fileImportCancelled, setFileImportCancelled] = useState(false);
+  const fileImportControllers = useRef(new Set<AbortController>());
   const [error, setError]     = useState<string|null>(null);
   const [results, setResults] = useState<MatchResult[]|null>(null);
   const [tab, setTab]         = useState<TabId>("saved");
@@ -4108,10 +6344,12 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
   const [showSettings, setShowSettings] = useState(false);
   const [resultSearch, setResultSearch] = useState("");
   const [resultType, setResultType] = useState<"all" | "مدفوع" | "مستلم">("all");
+  const [resultAccountChannel, setResultAccountChannel] = useState<AccountChannelFilter>("all");
   const [minAmount, setMinAmount] = useState("");
   const [maxAmount, setMaxAmount] = useState("");
   const [toast, setToast] = useState<string | null>(null);
-  const [referenceLocator, setReferenceLocator] = useState<{ row: BankRow | CashierRow; locations: ReferenceLocation[] } | null>(null);
+  const [referenceLocator, setReferenceLocator] = useState<ReferenceLocatorState | null>(null);
+  const [referenceCardMode, setReferenceCardMode] = useState<"summary" | "full" | null>(null);
   const [referenceFocus, setReferenceFocus] = useState<string | null>(null);
 
   const [visaItems, setVisaItems] = useState<VisaItem[]>([]);
@@ -4251,20 +6489,37 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
     visaItems, heldItems, returnedHeldBank, returnedHeldCashier, rejectedSpecialCashierIds, mahmoudWalletSelectedIds, rowNotes
   ]);
 
-  const trackFileImport = async (task: () => Promise<void>) => {
+  useEffect(() => () => {
+    fileImportControllers.current.forEach(controller => controller.abort());
+    fileImportControllers.current.clear();
+  }, []);
+
+  const trackFileImport = async (task: (signal: AbortSignal) => Promise<void>) => {
+    const controller = new AbortController();
+    fileImportControllers.current.add(controller);
+    setFileImportCancelled(false);
     setActiveFileImports(count => count + 1);
     try {
-      await task();
+      await task(controller.signal);
     } finally {
+      fileImportControllers.current.delete(controller);
       setActiveFileImports(count => Math.max(0, count - 1));
     }
   };
 
-  const loadBank=async(files:File[],append=false)=>{
+  const cancelFileImports = () => {
+    const controllers = [...fileImportControllers.current];
+    if (!controllers.length) return;
+    setError(null);
+    setFileImportCancelled(true);
+    controllers.forEach(controller => controller.abort());
+  };
+
+  const loadBank=async(files:File[],append:boolean|undefined,signal:AbortSignal)=>{
     setError(null);setResults(null);
     try {
       const previous=append&&bankRowsRaw.length?{fileName:bankFileSnapshots[0]?.label??bankFile?.name??"الكشف السابق",headers:bankHeaders,rows:bankRowsRaw}:undefined;
-      const {headers,rows,fileName}=await parseAndMergeFiles(files,"bank",previous);
+      const {headers,rows,fileName}=await parseAndMergeFiles(files,"bank",signal,previous);
       const mergedFileCount=(append&&bankRowsRaw.length?Math.max(1,bankFileCount):0)+files.length;
       setBankFile(files[0]);setBankFileCount(mergedFileCount);
       setBankSwap(false);
@@ -4272,14 +6527,14 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
       setBankMap({date:autoDetectBankDate(headers),desc:autoDetect(headers,HINTS.desc),debit:autoDetect(headers,HINTS.debit),credit:autoDetect(headers,HINTS.credit),accountType:autoDetect(headers,HINTS.accountType),ref:autoDetect(headers,HINTS.ref)});
       setBankFileSessionId(id => id + 1);
       setBankFileSnapshots(prev => [{ label: fileName, headers, rows, savedAt: new Date().toLocaleString("ar-SA"), fileCount: mergedFileCount }, ...prev].slice(0, 5));
-    } catch(e){setError((e as Error).message);}
+    } catch(e){if(!signal.aborted)setError((e as Error).message);}
   };
-  const loadCash=async(files:File[],append=false)=>{
+  const loadCash=async(files:File[],append:boolean|undefined,signal:AbortSignal)=>{
     setError(null);setResults(null);
     setRejectedSpecialCashierIds(new Set());
     try {
       const previous=append&&cashRowsRaw.length?{fileName:cashFileSnapshots[0]?.label??cashFile?.name??"الكشف السابق",headers:cashHeaders,rows:cashRowsRaw}:undefined;
-      const {headers,rows,fileName}=await parseAndMergeFiles(files,"cash",previous);
+      const {headers,rows,fileName}=await parseAndMergeFiles(files,"cash",signal,previous);
       const mergedFileCount=(append&&cashRowsRaw.length?Math.max(1,cashFileCount):0)+files.length;
       setCashFile(files[0]);setCashFileCount(mergedFileCount);
       setCashSwap(false);
@@ -4287,40 +6542,40 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
       setCashMap({date:autoDetect(headers,HINTS.date),name:autoDetectInvoiceName(headers),debit:autoDetect(headers,HINTS.debit),credit:autoDetect(headers,HINTS.credit),accountType:autoDetect(headers,HINTS.accountType),ref:autoDetect(headers,HINTS.ref),userId:autoDetect(headers,HINTS.userId)});
       setCashFileSessionId(id => id + 1);
       setCashFileSnapshots(prev => [{ label: fileName, headers, rows, savedAt: new Date().toLocaleString("ar-SA"), fileCount: mergedFileCount }, ...prev].slice(0, 5));
-    } catch(e){setError((e as Error).message);}
+    } catch(e){if(!signal.aborted)setError((e as Error).message);}
   };
-  const loadWalletBank = async (files: File[], append=false) => {
+  const loadWalletBank = async (files: File[], append:boolean|undefined, signal:AbortSignal) => {
     setError(null); setResults(null);
     try {
       const previous=append&&walletBankRows.length?{fileName:walletBankFileSnapshots[0]?.label??walletBankFile?.name??"الكشف السابق",headers:walletBankHeaders,rows:walletBankRows}:undefined;
-      const { headers, rows, fileName } = await parseAndMergeFiles(files,"bank",previous);
+      const { headers, rows, fileName } = await parseAndMergeFiles(files,"bank",signal,previous);
       const mergedFileCount=(append&&walletBankRows.length?Math.max(1,walletBankFileCount):0)+files.length;
       setWalletBankFile(files[0]);setWalletBankFileCount(mergedFileCount);
       setWalletBankHeaders(headers); setWalletBankRows(rows);
       setWalletBankMap({ date:autoDetectBankDate(headers), desc:autoDetect(headers,HINTS.desc), debit:autoDetect(headers,HINTS.debit), credit:autoDetect(headers,HINTS.credit), ref:autoDetect(headers,HINTS.ref) });
       setWalletBankFileSessionId(id => id + 1);
       setWalletBankFileSnapshots(prev => [{ label: fileName, headers, rows, savedAt: new Date().toLocaleString("ar-SA"), fileCount: mergedFileCount }, ...prev].slice(0, 5));
-    } catch (e) { setError((e as Error).message); }
+    } catch (e) { if(!signal.aborted)setError((e as Error).message); }
   };
-  const loadWalletCash = async (files: File[], append=false) => {
+  const loadWalletCash = async (files: File[], append:boolean|undefined, signal:AbortSignal) => {
     setError(null); setResults(null);
     setRejectedSpecialCashierIds(new Set());
     try {
       const previous=append&&walletCashRows.length?{fileName:walletCashFileSnapshots[0]?.label??walletCashFile?.name??"الكشف السابق",headers:walletCashHeaders,rows:walletCashRows}:undefined;
-      const { headers, rows, fileName } = await parseAndMergeFiles(files,"cash",previous);
+      const { headers, rows, fileName } = await parseAndMergeFiles(files,"cash",signal,previous);
       const mergedFileCount=(append&&walletCashRows.length?Math.max(1,walletCashFileCount):0)+files.length;
       setWalletCashFile(files[0]);setWalletCashFileCount(mergedFileCount);
       setWalletCashHeaders(headers); setWalletCashRows(rows);
       setWalletCashMap({ date:autoDetect(headers,HINTS.date), name:autoDetectInvoiceName(headers), debit:autoDetect(headers,HINTS.debit), credit:autoDetect(headers,HINTS.credit), ref:autoDetect(headers,HINTS.ref), userId:autoDetect(headers,HINTS.userId) });
       setWalletCashFileSessionId(id => id + 1);
       setWalletCashFileSnapshots(prev => [{ label: fileName, headers, rows, savedAt: new Date().toLocaleString("ar-SA"), fileCount: mergedFileCount }, ...prev].slice(0, 5));
-    } catch (e) { setError((e as Error).message); }
+    } catch (e) { if(!signal.aborted)setError((e as Error).message); }
   };
-  const loadJawwalBank = async (files: File[], append=false) => {
+  const loadJawwalBank = async (files: File[], append:boolean|undefined, signal:AbortSignal) => {
     setError(null); setResults(null);
     try {
       const previous=append&&jawwalBankRows.length?{fileName:jawwalBankFileSnapshots[0]?.label??jawwalBankFile?.name??"الكشف السابق",headers:jawwalBankHeaders,rows:jawwalBankRows}:undefined;
-      const merged = await parseAndMergeFiles(files,"jawwalBank",previous);
+      const merged = await parseAndMergeFiles(files,"jawwalBank",signal,previous);
       const { headers, rows } = cleanJawwalPayLedger(merged.headers, merged.rows);
       const { fileName } = merged;
       const mergedFileCount=(append&&jawwalBankRows.length?Math.max(1,jawwalBankFileCount):0)+files.length;
@@ -4344,13 +6599,13 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
       });
       setJawwalBankFileSessionId(id => id + 1);
       setJawwalBankFileSnapshots(prev => [{ label: fileName, headers, rows, savedAt: new Date().toLocaleString("ar-SA"), fileCount: mergedFileCount }, ...prev].slice(0, 5));
-    } catch (e) { setError((e as Error).message); }
+    } catch (e) { if(!signal.aborted)setError((e as Error).message); }
   };
-  const loadJawwalCash = async (files: File[], append=false) => {
+  const loadJawwalCash = async (files: File[], append:boolean|undefined, signal:AbortSignal) => {
     setError(null); setResults(null);
     try {
       const previous=append&&jawwalCashRows.length?{fileName:jawwalCashFileSnapshots[0]?.label??jawwalCashFile?.name??"الكشف السابق",headers:jawwalCashHeaders,rows:jawwalCashRows}:undefined;
-      const { headers, rows, fileName } = await parseAndMergeFiles(files,"cash",previous);
+      const { headers, rows, fileName } = await parseAndMergeFiles(files,"cash",signal,previous);
       const mergedFileCount=(append&&jawwalCashRows.length?Math.max(1,jawwalCashFileCount):0)+files.length;
       setJawwalCashFile(files[0]);setJawwalCashFileCount(mergedFileCount);
       setJawwalCashSwap(false);
@@ -4358,13 +6613,13 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
       setJawwalCashMap({ date:autoDetect(headers,HINTS.date), name:autoDetectInvoiceName(headers), debit:autoDetect(headers,HINTS.debit), credit:autoDetect(headers,HINTS.credit), ref:autoDetect(headers,HINTS.ref), userId:autoDetect(headers,HINTS.userId) });
       setJawwalCashFileSessionId(id => id + 1);
       setJawwalCashFileSnapshots(prev => [{ label: fileName, headers, rows, savedAt: new Date().toLocaleString("ar-SA"), fileCount: mergedFileCount }, ...prev].slice(0, 5));
-    } catch (e) { setError((e as Error).message); }
+    } catch (e) { if(!signal.aborted)setError((e as Error).message); }
   };
-  const loadCustomSource = async (platformId: number, slot: "transfer" | "invoice", files: File[]) => {
+  const loadCustomSource = async (platformId: number, slot: "transfer" | "invoice", files: File[], signal:AbortSignal) => {
     setError(null);
     setResults(null);
     try {
-      const { headers, rows, fileName } = await parseAndMergeFiles(files,slot === "invoice" ? "cash" : "bank");
+      const { headers, rows, fileName } = await parseAndMergeFiles(files,slot === "invoice" ? "cash" : "bank",signal);
       const source: PlatformSource = {
         fileName,
         headers,
@@ -4384,7 +6639,7 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
       };
       setCustomPlatforms((current) => current.map((platform) => platform.id === platformId ? { ...platform, [slot]: source } : platform));
     } catch (e) {
-      setError((e as Error).message);
+      if(!signal.aborted)setError((e as Error).message);
     }
   };
 
@@ -5167,6 +7422,43 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
     () => (results?.filter(r => r.type === "unmatchedBank") as any[] ?? []).sort((a,b) => b.bank.rawAmount - a.bank.rawAmount),
     [results]
   );
+
+  const toggleCrossChannelTransfer = async (cashier: CashierRow, bank: BankRow) => {
+    const pairKey = `${transactionKey(cashier)}|${transactionKey(bank)}`;
+    const existing = crossChannelTransfers.find(item =>
+      item.cashierKey === transactionKey(cashier) && item.bankKey === transactionKey(bank)
+    );
+    const next = existing
+      ? crossChannelTransfers.filter(item =>
+          item.cashierKey !== transactionKey(cashier) || item.bankKey !== transactionKey(bank)
+        )
+      : [
+          ...crossChannelTransfers,
+          {
+            cashierKey: transactionKey(cashier),
+            bankKey: transactionKey(bank),
+            sourceAccount: cashier.accountType || "",
+            targetAccount: bank.accountType || "",
+            amount: Math.abs(cashier.matchAmount || cashier.amount),
+            debit: Math.abs(cashier.debit),
+            credit: Math.abs(cashier.credit),
+            date: cashier.date || bank.date || "",
+            processedAt: new Date().toISOString(),
+          } satisfies CrossChannelTransfer,
+        ];
+    setCrossChannelTransfers(next);
+    const key = `taswiyah_cross_channel_transfers:${username.normalize("NFKC").trim().toLocaleLowerCase("en-US")}`;
+    try {
+      if (centralStorageEnabled) await centralStorageSet(key, next);
+      else localStorage.setItem(key, JSON.stringify(next));
+      setToast(existing
+        ? "تم إلغاء ترحيل اختلاف القناة."
+        : `تم ترحيل فاتورة ${fmtNum(next.at(-1)?.amount ?? 0)} ₪ من ${cashier.accountType || "القناة الأصلية"} إلى ${bank.accountType || "قناة الحوالة"}.`);
+    } catch (error) {
+      console.error("تعذر حفظ ترحيل اختلاف القناة:", error);
+    }
+    void pairKey;
+  };
 
   const unmatchedBankForSuggestions = useMemo(() =>
     results?.filter(r => r.type === "unmatchedBank").map((r: any) => r.bank as BankRow) ?? []
@@ -6328,6 +8620,9 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
     if (!results) return null;
     return {
       saved: results.filter(r => r.type === "saved").length,
+      accountTypeDiff: savedRows.filter(row =>
+        accountChannelsDiffer(row.bank.accountType, row.cashier.accountType)
+      ).length,
       pending: results.filter(r => r.type === "pending").length,
       manual: results.filter((r:any) => r.type === "saved" && (r.savedMatch as SavedMatch).isManual).length,
       review: reviewItems.length,
@@ -6339,18 +8634,26 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
       uCashier: results.filter(r => r.type === "unmatchedCashier").length,
       uBank: results.filter(r => r.type === "unmatchedBank").length,
     };
-  }, [results, visaItems, heldItems, nonReconciliationBankRows, reviewItems]);
+  }, [results, savedRows, visaItems, heldItems, nonReconciliationBankRows, reviewItems]);
 
   const filterResult = (row: any) => {
     const cashier = row.cashier as CashierRow | undefined;
     const bank = row.bank as BankRow | undefined;
     const text = `${cashier?.name || ""} ${bank?.description || ""} ${cashier ? defaultReferenceForRow(cashier) : ""} ${bank ? defaultReferenceForRow(bank) : ""}`.toLowerCase();
     const amount = bank?.rawAmount ?? cashier?.amount ?? 0;
+    const accountChannelMatches = resultAccountChannel === "all" ||
+      accountChannelKey(cashier?.accountType ?? "") === resultAccountChannel ||
+      accountChannelKey(bank?.accountType ?? "") === resultAccountChannel;
     return (!resultSearch.trim() || text.includes(resultSearch.trim().toLowerCase())) &&
       (resultType === "all" || cashier?.type === resultType || bank?.type === resultType) &&
+      accountChannelMatches &&
       (!minAmount || amount >= Number(minAmount)) && (!maxAmount || amount <= Number(maxAmount));
   };
   const visibleSavedRows = savedRows.filter(filterResult);
+  const visibleAccountTypeDiffRows = visibleSavedRows.filter(row =>
+    !row.savedMatch?.splitGroupId
+    && accountChannelsDiffer(row.bank.accountType, row.cashier.accountType)
+  );
   const visiblePendingRows = pendingRows.filter(filterResult);
   const pagedPendingRows = useMemo(() => {
     const totalPages = Math.max(1, Math.ceil(visiblePendingRows.length / PENDING_PAGE_SIZE));
@@ -6388,6 +8691,58 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
     selectedRows.forEach(({ bank, reason }) => handleHoldBank(bank, reason));
     setSelectedNonReconBankKeys(new Set());
   };
+  const selectedMerchantBankRows = visibleFilteredNonReconciliationBankRows.filter(({ bank, reason }) =>
+    reason === "عمولات المشتريات والتجار" && selectedNonReconBankKeys.has(transactionKey(bank))
+  );
+  const exportSelectedMerchantBankRows = () => {
+    const rowsToExport = selectedMerchantBankRows.length ? selectedMerchantBankRows : visibleMerchantRows;
+    if (!rowsToExport.length) return;
+    const sheet = XLSX.utils.json_to_sheet(rowsToExport.map(({ bank }) => ({
+      التاريخ: bank.date,
+      البيان: bank.description,
+      رقم_التفويض: bank.description.match(/\b\d{3,}\/(\d{4,})\/\d{3,}\b/)?.[1] ?? "",
+      مدين: bank.debit,
+      دائن: bank.credit,
+      المبلغ: bank.rawAmount,
+      نوع_الحساب: bank.accountType || "",
+    })));
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, sheet, "مشتريات عمولة التجار");
+    XLSX.writeFile(workbook, `مشتريات-عمولة-تجار-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  };
+  const sendSelectedMerchantBankRowsToVisa = async () => {
+    if (!selectedMerchantBankRows.length) return;
+    const key = "visa_reconciliation_pending_merchant_authorizations";
+    try {
+      const existing = centralStorageEnabled
+        ? await centralStorageGet<Array<{ id: string } & Record<string, unknown>>>(key) ?? []
+        : JSON.parse(localStorage.getItem(key) || "[]") as Array<{ id: string } & Record<string, unknown>>;
+      const existingIds = new Set(existing.map(row => row.id));
+      const imported = selectedMerchantBankRows.map(({ bank }) => {
+        const parts = bank.description.match(/\b\d{3,}\/(\d{4,})\/\d{3,}\b/);
+        const [day, month, year] = (bank.date || "").match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/)?.slice(1) ?? [];
+        const isoDate = year ? `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}` : bank.date || "";
+        return {
+          id: `merchant-${bank._fileSessionId ?? bankFileSessionId}-${bank.id}`,
+          date: isoDate,
+          authorization: parts?.[1] ?? "",
+          card: "",
+          amount: Math.abs(bank.rawAmount),
+          bankReference: bank.description,
+          source: "merchant_commission" as const,
+          sourceLabel: "مشتريات عمولة تجار",
+        };
+      }).filter(row => row.date && row.amount > 0 && !existingIds.has(row.id));
+      const next = [...existing, ...imported];
+      if (centralStorageEnabled) await centralStorageSet(key, next);
+      else localStorage.setItem(key, JSON.stringify(next));
+      setSelectedNonReconBankKeys(new Set());
+      onNavigateToAppSection?.("visaReconciliation");
+    } catch (error) {
+      console.error("تعذر إرسال حركات مشتريات عمولة التجار إلى منصة الفيزا:", error);
+      window.alert(error instanceof Error ? `تعذر الإرسال: ${error.message}` : "تعذر إرسال الحركات إلى منصة الفيزا.");
+    }
+  };
   const handleTransferHeldMerchantToC = (items: HeldItem[]) => {
     const bankRows = items
       .filter(item => item.kind === "bank" && isMerchantPurchaseDescription((item.data as BankRow).description))
@@ -6412,6 +8767,55 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
     }
 
     const isResolvedBank = "rawAmount" in row;
+    const matchedRowsByKey = new Map<string, BankRow | CashierRow>();
+    const addMatchedRow = (matchedRow: BankRow | CashierRow) => {
+      if (transactionKey(matchedRow) !== key) matchedRowsByKey.set(transactionKey(matchedRow), matchedRow);
+    };
+    const relatedResults = (results ?? []).filter(item => {
+      if (item.type === "manualGroup") {
+        return [...item.group.banks, ...item.group.cashiers].some(itemRow => transactionKey(itemRow) === key);
+      }
+      return (("bank" in item && transactionKey(item.bank) === key)
+        || ("cashier" in item && transactionKey(item.cashier) === key));
+    });
+    relatedResults.forEach(item => {
+      if (item.type === "saved" || item.type === "pending") {
+        addMatchedRow(transactionKey(item.bank) === key ? item.cashier : item.bank);
+      } else if (item.type === "manualGroup") {
+        (isResolvedBank ? item.group.cashiers : item.group.banks).forEach(addMatchedRow);
+      }
+    });
+
+    const relatedSavedMatches = savedMatches.filter(match => isResolvedBank
+      ? match.bankId === row.id && (match.bankSessionId ?? 0) === (row._fileSessionId ?? 0)
+      : match.cashierId === row.id && (match.cashierSessionId ?? 0) === (row._fileSessionId ?? 0));
+    relatedSavedMatches.forEach(match => {
+      const peer = isResolvedBank
+        ? [...cashierSourceRows, ...returnedHeldCashier].find(item =>
+          item.id === match.cashierId && (item._fileSessionId ?? 0) === (match.cashierSessionId ?? 0))
+        : [...bankSourceRows, ...returnedHeldBank].find(item =>
+          item.id === match.bankId && (item._fileSessionId ?? 0) === (match.bankSessionId ?? 0));
+      if (peer) addMatchedRow(peer);
+    });
+
+    const relatedManualGroups = manualGroups.filter(group =>
+      [...group.banks, ...group.cashiers].some(item => transactionKey(item) === key)
+    );
+    relatedManualGroups.forEach(group =>
+      (isResolvedBank ? group.cashiers : group.banks).forEach(addMatchedRow)
+    );
+
+    const hasConfirmedMatch = relatedSavedMatches.length > 0 || relatedResults.some(item => item.type === "saved");
+    const hasManualMatch = relatedManualGroups.length > 0 || relatedResults.some(item => item.type === "manualGroup");
+    const hasPendingMatch = relatedResults.some(item => item.type === "pending");
+    const isClassified = relatedResults.some(item =>
+      item.type === "visa" || item.type === "jawwalPay" || item.type === "mahmoudWallet"
+    );
+    const matchStatus = hasConfirmedMatch ? "مطابقة مؤكدة"
+      : hasManualMatch ? "مطابقة يدوية"
+        : hasPendingMatch ? "مطابقة منتظرة"
+          : isClassified ? "مصنفة خارج المطابقة"
+            : "غير مطابقة";
     const locations: ReferenceLocation[] = [];
     const addLocation = (location: ReferenceLocation) => {
       if (!locations.some(item => item.id === location.id)) locations.push(location);
@@ -6493,7 +8897,8 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
       addLocation({ id: "manual-workbench", label: "المطابقة اليدوية", detail: isResolvedBank ? (row as BankRow).description : (row as CashierRow).name, page: "manual" });
     }
 
-    setReferenceLocator({ row, locations });
+    setReferenceCardMode(null);
+    setReferenceLocator({ row, locations, matchStatus, matchedRows: Array.from(matchedRowsByKey.values()) });
   };
 
   const handleOpenStageAInvoiceReference = (invoice: StageAResult) => {
@@ -6612,49 +9017,110 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
   const referenceInvoiceRow = referenceLocator && !("rawAmount" in referenceLocator.row)
     ? referenceLocator.row
     : null;
+  const referenceFullDetails = referenceLocator
+    ? "rawAmount" in referenceLocator.row
+      ? ([
+          ["البيان", referenceLocator.row.description || "—"],
+          ["بيانات المرسل", referenceLocator.row.senderData || "—"],
+          ["رقم الحوالة", referenceLocator.row.ref || defaultReferenceForRow(referenceLocator.row)],
+          ["نوع الحركة", referenceLocator.row.type],
+          ["نوع الحساب", referenceLocator.row.accountType || "—"],
+          ["التاريخ", referenceLocator.row.date || "—"],
+          ["المبلغ", `${fmtNum(referenceLocator.row.rawAmount)} ₪`],
+        ] as const)
+      : ([
+          ["اسم الفاتورة", referenceLocator.row.name || "—"],
+          ["رقم المستخدم", referenceLocator.row.userId || "—"],
+          ["تاريخ الفاتورة", referenceLocator.row.date || "—"],
+          ["وقت التسجيل", referenceLocator.row.registrationTime || "—"],
+          ["رقم الفاتورة", referenceLocator.row.invoiceNumber || referenceLocator.row.ref || defaultReferenceForRow(referenceLocator.row)],
+          ["رقم الزبون", referenceLocator.row.customerNumber || "—"],
+          ["منصة / طريقة الدفع", referenceLocator.row.category || referenceLocator.row.accountType || "—"],
+          ["نوع الحساب", referenceLocator.row.accountType || "—"],
+          ["نوع الحركة", referenceLocator.row.type],
+          ["إجمالي الفاتورة", referenceLocator.row.invoiceTotal == null ? "—" : `${fmtNum(referenceLocator.row.invoiceTotal)} ₪`],
+          ["المبلغ", `${fmtNum(referenceLocator.row.matchAmount)} ₪`],
+          ["نقدي", referenceLocator.row.cashAmount == null ? "—" : `${fmtNum(referenceLocator.row.cashAmount)} ₪`],
+          ["شيك", referenceLocator.row.checkAmount == null ? "—" : `${fmtNum(referenceLocator.row.checkAmount)} ₪`],
+          ["مدفوع بالكارد / التطبيق", referenceLocator.row.cardAmount == null ? "—" : `${fmtNum(referenceLocator.row.cardAmount)} ₪`],
+          ["متبقي على الحساب", referenceLocator.row.debtAmount == null ? "—" : `${fmtNum(referenceLocator.row.debtAmount)} ₪`],
+          ["الخصم", referenceLocator.row.discountAmount == null ? "—" : referenceLocator.row.discountAmount > 0 ? `${fmtNum(referenceLocator.row.discountAmount)} ₪` : "لا يوجد خصم"],
+        ] as const)
+    : [];
+  const referenceMatchStatusClass = referenceLocator?.matchStatus === "مطابقة مؤكدة" || referenceLocator?.matchStatus === "مطابقة يدوية"
+    ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+    : referenceLocator?.matchStatus === "مطابقة منتظرة"
+      ? "border-amber-200 bg-amber-50 text-amber-800"
+      : referenceLocator?.matchStatus === "غير مطابقة"
+        ? "border-slate-200 bg-slate-100 text-slate-700"
+        : "border-indigo-200 bg-indigo-50 text-indigo-800";
   const referenceLocatorDialog = referenceLocator && (
     <div className="fixed inset-0 z-[140] flex items-center justify-center bg-black/50 p-4" onMouseDown={event => {
       if (event.target === event.currentTarget) setReferenceLocator(null);
     }}>
-      <section role="dialog" aria-modal="true" aria-labelledby="reference-locator-title" className="w-full max-w-3xl overflow-hidden rounded-2xl border bg-card shadow-2xl">
+      <section role="dialog" aria-modal="true" aria-labelledby="reference-locator-title" className="max-h-[88vh] w-full max-w-5xl overflow-y-auto rounded-2xl border bg-card shadow-2xl">
         <header className="flex items-start justify-between gap-4 border-b p-4">
           <div>
-            <h2 id="reference-locator-title" className="font-bold">أماكن الحركة</h2>
-            <p className="mt-1 font-mono text-sm font-bold text-indigo-700">{defaultReferenceForRow(referenceLocator.row)}</p>
-            <p className="mt-1 text-xs text-muted-foreground">
-              {"rawAmount" in referenceLocator.row ? referenceLocator.row.description : referenceLocator.row.name}
-              {" · "}
-              {fmtNum("rawAmount" in referenceLocator.row ? referenceLocator.row.rawAmount : referenceLocator.row.matchAmount)} ₪
-            </p>
+            <h2 id="reference-locator-title" className="font-bold">تفاصيل الحركة</h2>
+            <p className="mt-1 text-xs text-muted-foreground">رقم المرجع <span className="font-mono font-bold text-indigo-700">{defaultReferenceForRow(referenceLocator.row)}</span></p>
           </div>
           <button type="button" onClick={() => setReferenceLocator(null)} aria-label="إغلاق" className="rounded-lg p-2 hover:bg-muted"><X className="h-4 w-4" /></button>
         </header>
-        {!("rawAmount" in referenceLocator.row) && <div className="grid grid-cols-2 gap-2 border-b bg-indigo-50/40 p-4 text-xs sm:grid-cols-3">
-          {([
-            ["رقم المستخدم", referenceLocator.row.userId || "—"],
-            ["تاريخ الفاتورة", referenceLocator.row.date || "—"],
-            ["وقت التسجيل", referenceLocator.row.registrationTime || "—"],
-            ["رقم الفاتورة", referenceLocator.row.invoiceNumber || referenceLocator.row.ref || "—"],
-            ["رقم الزبون", referenceLocator.row.customerNumber || "—"],
-            ["منصة / طريقة الدفع", referenceLocator.row.category || referenceLocator.row.accountType || "—"],
-            ["إجمالي الفاتورة", referenceLocator.row.invoiceTotal == null ? "—" : `${fmtNum(referenceLocator.row.invoiceTotal)} ₪`],
-            ["نقدي", referenceLocator.row.cashAmount == null ? "—" : `${fmtNum(referenceLocator.row.cashAmount)} ₪`],
-            ["شيك", referenceLocator.row.checkAmount == null ? "—" : `${fmtNum(referenceLocator.row.checkAmount)} ₪`],
-            ["مدفوع بالكارد / التطبيق", referenceLocator.row.cardAmount == null ? "—" : `${fmtNum(referenceLocator.row.cardAmount)} ₪`],
-            ["متبقي على الحساب", referenceLocator.row.debtAmount == null ? "—" : `${fmtNum(referenceLocator.row.debtAmount)} ₪`],
-            ["الخصم", referenceLocator.row.discountAmount == null ? "—" : referenceLocator.row.discountAmount > 0 ? `${fmtNum(referenceLocator.row.discountAmount)} ₪` : "لا يوجد خصم"],
-          ] as const).map(([label, value]) => <div key={label} className="rounded-lg border bg-white p-2"><span className="block text-[10px] text-muted-foreground">{label}</span><strong className="mt-1 block">{value}</strong></div>)}
-        </div>}
-        <div className="space-y-2 p-4">
-          {referenceLocator.locations.map(location => (
-            <button key={location.id} type="button" onClick={() => followReferenceLocation(location)}
-              className="flex w-full items-center justify-between gap-3 rounded-xl border p-3 text-right hover:border-indigo-300 hover:bg-indigo-50">
-              <span><b className="block text-sm">{location.label}</b><span className="mt-1 block text-xs text-muted-foreground">{location.detail}</span></span>
-              <ArrowUpRight className="h-4 w-4 shrink-0 text-indigo-700" />
+        <div className="border-b bg-slate-50/60 p-4">
+          <p className="mb-2 text-xs font-medium text-slate-700">اختر طريقة عرض البطاقة، ثم اضغط Enter:</p>
+          <div role="group" aria-label="اختيار طريقة عرض بطاقة المرجع" className="flex flex-wrap gap-2">
+            <button type="button" autoFocus aria-pressed={referenceCardMode === "summary"} onClick={() => setReferenceCardMode("summary")}
+              className={`rounded-lg border px-4 py-2 text-sm font-semibold transition-colors ${referenceCardMode === "summary" ? "border-indigo-500 bg-indigo-600 text-white" : "border-slate-300 bg-white text-slate-700 hover:bg-indigo-50"}`}>
+              مختصر
             </button>
-          ))}
-          {!referenceLocator.locations.length && <p className="rounded-lg bg-muted/50 p-3 text-sm text-muted-foreground">لم أجد لهذه الحركة موقعاً محفوظاً حالياً. جرّب المطابقة اليدوية أو أعد تشغيل المطابقة العامة.</p>}
-          {page === "assist" && referenceInvoiceRow && (
+            <button type="button" aria-pressed={referenceCardMode === "full"} onClick={() => setReferenceCardMode("full")}
+              className={`rounded-lg border px-4 py-2 text-sm font-semibold transition-colors ${referenceCardMode === "full" ? "border-indigo-500 bg-indigo-600 text-white" : "border-slate-300 bg-white text-slate-700 hover:bg-indigo-50"}`}>
+              كامل
+            </button>
+          </div>
+        </div>
+        {referenceCardMode === "summary" && (
+          <div className="space-y-3 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-slate-800">التفاصيل المختصرة</h3>
+              <span className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold ${referenceMatchStatusClass}`}>{referenceLocator.matchStatus}</span>
+            </div>
+            {referenceLocator.matchedRows.length > 0 && <p className="text-[11px] text-muted-foreground">مطابق مع {referenceLocator.matchedRows.length} {referenceLocator.matchedRows.length === 1 ? "حركة" : "حركات"}</p>}
+            <ReferenceDetailCard row={referenceLocator.row} heading="الحركة المحددة" />
+            {referenceLocator.matchedRows.map(row => (
+              <ReferenceDetailCard key={transactionKey(row)} row={row} heading="مطابقة معها" />
+            ))}
+          </div>
+        )}
+        {referenceCardMode === "full" && (
+          <div className="space-y-2 p-4">
+            <h3 className="text-sm font-bold text-slate-800">أماكن الحركة</h3>
+            <div className="grid grid-cols-2 gap-2 border-b bg-indigo-50/40 p-4 text-xs sm:grid-cols-3">
+              {referenceFullDetails.map(([label, value]) => (
+                <div key={label} className="min-w-0 rounded-lg border bg-white p-2">
+                  <span className="block text-[10px] text-muted-foreground">{label}</span>
+                  <strong className="mt-1 block break-words">{value}</strong>
+                </div>
+              ))}
+            </div>
+            <h4 className="pt-2 text-xs font-semibold text-slate-700">اختيار مكان الحركة</h4>
+            {referenceLocator.locations.map(location => (
+              <button key={location.id} type="button" onClick={() => followReferenceLocation(location)}
+                className="flex w-full items-center justify-between gap-3 rounded-xl border p-3 text-right hover:border-indigo-300 hover:bg-indigo-50">
+                <span><b className="block text-sm">{location.label}</b><span className="mt-1 block text-xs text-muted-foreground">{location.detail}</span></span>
+                <ArrowUpRight className="h-4 w-4 shrink-0 text-indigo-700" />
+              </button>
+            ))}
+            {!referenceLocator.locations.length && <p className="rounded-lg bg-muted/50 p-3 text-xs text-muted-foreground">لا يوجد موقع محفوظ لهذه الحركة حالياً. يمكنك الرجوع إلى الجدول ومتابعة الاختيار.</p>}
+          </div>
+        )}
+        {referenceCardMode === null && (
+          <p className="m-4 rounded-lg border border-slate-200 bg-white p-3 text-xs text-slate-600">
+            استخدم Tab للتنقل بين «مختصر» و«كامل»، ثم Enter لعرض البطاقة.
+          </p>
+        )}
+        {page === "assist" && referenceInvoiceRow && (
+          <div className="px-4 pb-4">
             <button
               type="button"
               onClick={() => {
@@ -6668,8 +9134,8 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
             >
               تخطي هذه الفاتورة في مساعد المطابقة
             </button>
-          )}
-        </div>
+          </div>
+        )}
       </section>
     </div>
   );
@@ -6680,7 +9146,7 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  useEffect(() => { setPendingPage(1); }, [resultSearch, resultType, minAmount, maxAmount]);
+  useEffect(() => { setPendingPage(1); }, [resultSearch, resultType, resultAccountChannel, minAmount, maxAmount]);
 
   const saveProject = async (name: string) => {
     const projects = await loadProjectsList();
@@ -7145,6 +9611,10 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
       bank={reportBankRows}
       cashier={reportCashierRows}
       results={results}
+      username={username}
+      crossChannelTransfers={crossChannelTransfers}
+      confirmedAccountDiffs={savedRows}
+      onToggleCrossChannelTransfer={toggleCrossChannelTransfer}
       stageAInvoices={stageAInvoices}
       stageADatabaseSummary={stageADatabaseSummary}
       bankSplits={bankSplits}
@@ -7202,7 +9672,7 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
   }
 
   if (page === "recon2") {
-    return <Suspense fallback={<PlatformLoading />}><Reconciliation2 projectSourceFiles={activeProjectSourceFiles} onNavigateToAppSection={onNavigateToAppSection} onClearAllSession={handleClearSession} onSafeActivities={onSafeActivities} onOpenInvoiceReference={handleOpenStageAInvoiceReference} onBack={() => setPage("main")} onStageBToMain={() => setPage("stageBChoice")} onStageAToMain={(results, summary) => {
+    return <Suspense fallback={<PlatformLoading />}><Reconciliation2 homeDesign={homeDesign} projectSourceFiles={activeProjectSourceFiles} onNavigateToAppSection={onNavigateToAppSection} onClearAllSession={handleClearSession} onSafeActivities={onSafeActivities} onOpenInvoiceReference={handleOpenStageAInvoiceReference} onBack={() => setPage("main")} onStageBToMain={() => setPage("stageBChoice")} onStageAToMain={(results, summary) => {
       const transferred = results;
       setStageAInvoices(previous => {
         const transferredKeys = new Set(transferred.map(result => `${result.source}:${result.id}`));
@@ -7392,59 +9862,59 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
           </header>
         )}
 
-        {page !== "upload" && <div className="flex flex-wrap items-center gap-3 justify-between">
-          <div><h1 className="text-xl font-bold">Taswiyah Hub Smart Reconciliation Platform</h1><p className="mt-1 text-xs text-muted-foreground">مراجعة مالية أسرع، بقرارات قابلة للتتبع</p></div>
-          <div className="flex max-w-5xl flex-wrap items-center justify-end gap-2">
-            <button type="button" onClick={() => setPage("recon2")} className="flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50">
-              <ChevronLeft className="h-4 w-4" />العودة إلى المنصة الأولى
-            </button>
-            <button onClick={() => setPage("assist")}
-              className="flex items-center gap-2 px-4 py-2 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-700 transition-colors">
-              <Sparkles className="h-4 w-4"/>مساعد المطابقة
-            </button>
-            <button onClick={() => setPage("manual")}
-              className="flex items-center gap-2 px-4 py-2 bg-green-600 text-white rounded-lg text-sm font-medium hover:bg-green-700 transition-colors">
-              <Save className="w-4 h-4"/>المطابقة اليدوية (تؤكد فوراً)
-            </button>
-            {activeFileImports === 0 && hasLoadedFiles && <button type="button" onClick={() => setConfirmedPlatformSummaryOpen(true)} aria-haspopup="dialog"
-              className="flex items-center gap-2 rounded-lg border border-violet-200 bg-violet-50 px-4 py-2 text-sm font-medium text-violet-800 hover:bg-violet-100">
-              <BarChart3 className="h-4 w-4" />إجماليات المنصات
-            </button>}
-            <button onClick={() => setPage("upload")}
-              className="flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2 text-sm font-medium text-blue-800 hover:bg-blue-100">
-              <Upload className="h-4 w-4"/>رفع وإدارة الملفات
-            </button>
-            <details className="relative">
-              <summary className="flex cursor-pointer list-none items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 shadow-sm hover:bg-slate-50">
-                خيارات إضافية <ChevronDown className="h-4 w-4" />
-              </summary>
-              <div className="absolute left-0 z-30 mt-2 flex w-72 flex-col gap-2 rounded-xl border bg-white p-3 shadow-xl">
-                <button onClick={() => setShowSettings(value => !value)} aria-expanded={showSettings} className={`rounded-lg border px-3 py-2 text-right text-xs font-semibold transition-colors ${showSettings ? "border-indigo-200 bg-indigo-50 text-indigo-800" : "text-slate-700 hover:bg-slate-50"}`}>إعدادات التسامح للمطابقة</button>
-                <button onClick={handleUndoMatch} disabled={!canUndoMatch} title="تراجع عن آخر إجراء (Ctrl+Z)" aria-label="تراجع عن آخر إجراء"
-                  className="flex items-center gap-1.5 rounded-lg border bg-white px-3 py-2 text-right text-xs font-medium hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40">
-                  <RotateCcw className="h-3.5 w-3.5"/>تراجع عن آخر إجراء{undoMatchCount > 1 ? ` (${undoMatchCount})` : ""}
-                </button>
-                <ProjectsBar onSave={saveProject} onLoad={loadProject} onDelete={deleteProject} />
-                <button type="button" onClick={() => { setPage("main"); setResults(previous => previous ?? []); setTab("review"); }}
-                  className="flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800 hover:bg-amber-100">
-                  <Star className="h-3.5 w-3.5" />المراجعة ({reviewItems.length})
-                </button>
-                <div className="relative">
-                  <button onClick={() => setShowDeleteMenu(value => !value)}
-                    className="flex w-full items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-right text-xs text-red-600 hover:bg-red-100">
-                    <Trash2 className="h-3.5 w-3.5"/>أدوات الحذف <ChevronDown className="h-3 w-3"/>
+        {page !== "upload" && <section className="relative overflow-visible rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+          <div className="absolute inset-y-4 right-0 w-1 rounded-l-full bg-gradient-to-b from-blue-600 via-cyan-500 to-emerald-500" />
+          <div className="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
+            <div className="min-w-0 pr-2">
+              <p className="text-[11px] font-bold tracking-wide text-cyan-700">منصة التسوية المالية</p>
+              <h1 className="mt-1 text-lg font-extrabold text-slate-900">Taswiyah Hub Smart Reconciliation Platform</h1>
+              <p className="mt-1 text-xs text-muted-foreground">مراجعة مالية أسرع، بقرارات قابلة للتتبع</p>
+            </div>
+            <nav aria-label="إجراءات منصة التسوية" className="flex flex-wrap items-center gap-2">
+              <button type="button" onClick={() => setPage("recon2")} className="inline-flex min-h-10 items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-semibold text-slate-700 transition hover:border-slate-300 hover:bg-slate-100">
+                <ChevronLeft className="h-4 w-4" />العودة إلى المنصة الأولى
+              </button>
+              <button type="button" onClick={() => setPage("assist")} className="inline-flex min-h-10 items-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-xs font-semibold text-indigo-800 transition hover:bg-indigo-100">
+                <Sparkles className="h-4 w-4" />مساعد المطابقة
+              </button>
+              <button type="button" onClick={() => setPage("manual")} className="inline-flex min-h-10 items-center gap-2 rounded-xl bg-gradient-to-l from-emerald-700 to-teal-600 px-3.5 py-2 text-xs font-bold text-white shadow-sm transition hover:from-emerald-800 hover:to-teal-700">
+                <Save className="h-4 w-4" />المطابقة اليدوية · تأكيد فوري
+              </button>
+              {activeFileImports === 0 && hasLoadedFiles && <button type="button" onClick={() => setConfirmedPlatformSummaryOpen(true)} aria-haspopup="dialog" className="inline-flex min-h-10 items-center gap-2 rounded-xl border border-violet-200 bg-violet-50 px-3.5 py-2 text-xs font-semibold text-violet-800 transition hover:bg-violet-100">
+                <BarChart3 className="h-4 w-4" />إجماليات المنصات
+              </button>}
+              <button type="button" onClick={() => setPage("upload")} className="inline-flex min-h-10 items-center gap-2 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-800 transition hover:bg-blue-100">
+                <Upload className="h-4 w-4" />رفع وإدارة الملفات
+              </button>
+              <details className="relative">
+                <summary className="flex min-h-10 cursor-pointer list-none items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50">
+                  خيارات إضافية <ChevronDown className="h-4 w-4" />
+                </summary>
+                <div className="absolute left-0 z-30 mt-2 flex w-72 flex-col gap-2 rounded-2xl border border-slate-200 bg-white p-3 text-slate-900 shadow-xl">
+                  <button type="button" onClick={() => setShowSettings(value => !value)} aria-expanded={showSettings} className={`rounded-xl border px-3 py-2.5 text-right text-xs font-semibold transition-colors ${showSettings ? "border-indigo-200 bg-indigo-50 text-indigo-800" : "border-slate-200 text-slate-700 hover:bg-slate-50"}`}>إعدادات التسامح للمطابقة</button>
+                  <button type="button" onClick={handleUndoMatch} disabled={!canUndoMatch} title="تراجع عن آخر إجراء (Ctrl+Z)" aria-label="تراجع عن آخر إجراء" className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-right text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40">
+                    <RotateCcw className="h-3.5 w-3.5" />تراجع عن آخر إجراء{undoMatchCount > 1 ? ` (${undoMatchCount})` : ""}
                   </button>
-                  {showDeleteMenu && <div className="mt-1 rounded-lg border bg-white py-1 text-xs shadow-lg">
-                    <button onClick={handleClearSavedMatches} disabled={!savedMatches.length} className="flex w-full items-center gap-2 px-3 py-2.5 text-right transition-colors hover:bg-red-50 disabled:opacity-40"><Trash2 className="h-3.5 w-3.5 text-red-600"/><span>مسح المطابقات المؤكدة</span><span className="mr-auto text-muted-foreground">{savedMatches.length}</span></button>
-                    <button onClick={() => handleClearSession()} className="flex w-full items-center gap-2 border-t px-3 py-2.5 text-right transition-colors hover:bg-amber-50"><RotateCcw className="h-3.5 w-3.5 text-amber-600"/><span>مسح الجلسة الحالية كاملة</span></button>
-                    <button onClick={() => handleClearSession(true)} disabled={!heldItems.length} className="flex w-full items-center gap-2 border-t px-3 py-2.5 text-right transition-colors hover:bg-blue-50 disabled:opacity-40"><RotateCcw className="h-3.5 w-3.5 text-blue-600"/><span>مسح الجلسة مع إبقاء المعلّقات</span><span className="mr-auto text-muted-foreground">{heldItems.length}</span></button>
-                    <button onClick={handleDeleteAllProjects} className="flex w-full items-center gap-2 border-t px-3 py-2.5 text-right transition-colors hover:bg-red-50"><FolderMinus className="h-3.5 w-3.5 text-red-600"/><span>حذف كل المشاريع المحفوظة</span></button>
-                  </div>}
+                  <ProjectsBar onSave={saveProject} onLoad={loadProject} onDelete={deleteProject} />
+                  <button type="button" onClick={() => { setPage("main"); setResults(previous => previous ?? []); setTab("review"); }} className="flex items-center gap-1.5 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-right text-xs font-semibold text-amber-800 hover:bg-amber-100">
+                    <Star className="h-3.5 w-3.5" />المراجعة ({reviewItems.length})
+                  </button>
+                  <div className="relative">
+                    <button type="button" onClick={() => setShowDeleteMenu(value => !value)} className="flex w-full items-center gap-1 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-right text-xs font-semibold text-red-700 hover:bg-red-100">
+                      <Trash2 className="h-3.5 w-3.5" />أدوات الحذف <ChevronDown className="h-3 w-3" />
+                    </button>
+                    {showDeleteMenu && <div className="mt-1 rounded-xl border border-slate-200 bg-white py-1 text-xs shadow-lg">
+                      <button type="button" onClick={handleClearSavedMatches} disabled={!savedMatches.length} className="flex w-full items-center gap-2 px-3 py-2.5 text-right text-slate-700 transition-colors hover:bg-red-50 disabled:opacity-40"><Trash2 className="h-3.5 w-3.5 text-red-600" /><span>مسح المطابقات المؤكدة</span><span className="mr-auto text-muted-foreground">{savedMatches.length}</span></button>
+                      <button type="button" onClick={() => handleClearSession()} className="flex w-full items-center gap-2 border-t border-slate-100 px-3 py-2.5 text-right text-slate-700 transition-colors hover:bg-amber-50"><RotateCcw className="h-3.5 w-3.5 text-amber-600" /><span>مسح الجلسة الحالية كاملة</span></button>
+                      <button type="button" onClick={() => handleClearSession(true)} disabled={!heldItems.length} className="flex w-full items-center gap-2 border-t border-slate-100 px-3 py-2.5 text-right text-slate-700 transition-colors hover:bg-blue-50 disabled:opacity-40"><RotateCcw className="h-3.5 w-3.5 text-blue-600" /><span>مسح الجلسة مع إبقاء المعلّقات</span><span className="mr-auto text-muted-foreground">{heldItems.length}</span></button>
+                      <button type="button" onClick={handleDeleteAllProjects} className="flex w-full items-center gap-2 border-t border-slate-100 px-3 py-2.5 text-right text-slate-700 transition-colors hover:bg-red-50"><FolderMinus className="h-3.5 w-3.5 text-red-600" /><span>حذف كل المشاريع المحفوظة</span></button>
+                    </div>}
+                  </div>
                 </div>
-              </div>
-            </details>
+              </details>
+            </nav>
           </div>
-        </div>}
+        </section>}
 
         {page !== "upload" && sessionRestoredNotice && (
           <div className="flex items-center gap-3 bg-green-50 border border-green-200 rounded-xl px-4 py-3">
@@ -7474,9 +9944,17 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
         {error && <div className="p-3 bg-red-100 text-red-800 rounded-lg text-sm">{error}</div>}
 
         {page === "upload" && activeFileImports > 0 && (
-          <div role="status" aria-live="polite" className="flex items-center gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900">
+          <div role="status" aria-live="polite" className="flex flex-wrap items-center gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900">
             <span className="h-5 w-5 animate-spin rounded-full border-2 border-blue-200 border-t-blue-700" />
-            <span>جارٍ قراءة الملفات وتجهيز البيانات في الخلفية… ({activeFileImports} عملية)</span>
+            <span className="flex-1">جارٍ قراءة الملفات وتجهيز البيانات في الخلفية… ({activeFileImports} عملية)</span>
+            <button type="button" onClick={cancelFileImports} className="shrink-0 rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50">
+              إلغاء الرفع
+            </button>
+          </div>
+        )}
+        {page === "upload" && fileImportCancelled && activeFileImports === 0 && (
+          <div role="status" className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+            تم إلغاء عمليات الرفع الجارية. الملفات التي اكتمل تجهيزها مسبقاً لم تتأثر.
           </div>
         )}
         {page === "upload" && activeFileImports === 0 && hasLoadedFiles && (
@@ -7536,7 +10014,7 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
                 </button>
               )}
             </div>
-            <DropZone file={bankFile} fileCount={bankFileCount} onFiles={(files, append) => trackFileImport(() => loadBank(files, append))} onClear={() => { setBankFile(null); setBankFileCount(0); setBankH([]); setBankRows([]); setResults(null); }} headers={bankHeaders} rows={bankRowsRaw} />
+            <DropZone file={bankFile} fileCount={bankFileCount} onFiles={(files, append) => trackFileImport(signal => loadBank(files, append, signal))} onClear={() => { setBankFile(null); setBankFileCount(0); setBankH([]); setBankRows([]); setResults(null); }} headers={bankHeaders} rows={bankRowsRaw} />
             {bankHeaders.length > 0 && (
               <div className="grid grid-cols-2 gap-2">
                 <Sel label="التاريخ" headers={bankHeaders} value={bankMap.date} onChange={v => setBankMap(m => ({ ...m, date: v }))} />
@@ -7594,7 +10072,7 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
                 </button>
               )}
             </div>
-            <DropZone file={cashFile} fileCount={cashFileCount} onFiles={(files, append) => trackFileImport(() => loadCash(files, append))} onClear={() => { setCashFile(null); setCashFileCount(0); setCashH([]); setCashRows([]); setResults(null); }} headers={cashHeaders} rows={cashRowsRaw} />
+            <DropZone file={cashFile} fileCount={cashFileCount} onFiles={(files, append) => trackFileImport(signal => loadCash(files, append, signal))} onClear={() => { setCashFile(null); setCashFileCount(0); setCashH([]); setCashRows([]); setResults(null); }} headers={cashHeaders} rows={cashRowsRaw} />
             {cashHeaders.length > 0 && (
               <div className="grid grid-cols-2 gap-2">
                 <Sel label="التاريخ" headers={cashHeaders} value={cashMap.date} onChange={v => setCashMap(m => ({ ...m, date: v }))} />
@@ -7653,7 +10131,7 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
                 </button>
               )}
             </div>
-            <DropZone file={walletBankFile} fileCount={walletBankFileCount} onFiles={(files, append) => trackFileImport(() => loadWalletBank(files, append))} onClear={() => { setWalletBankFile(null); setWalletBankFileCount(0); setWalletBankHeaders([]); setWalletBankRows([]); setResults(null); }} headers={walletBankHeaders} rows={walletBankRows} />
+            <DropZone file={walletBankFile} fileCount={walletBankFileCount} onFiles={(files, append) => trackFileImport(signal => loadWalletBank(files, append, signal))} onClear={() => { setWalletBankFile(null); setWalletBankFileCount(0); setWalletBankHeaders([]); setWalletBankRows([]); setResults(null); }} headers={walletBankHeaders} rows={walletBankRows} />
             {walletBankHeaders.length > 0 && <div className="grid grid-cols-2 gap-2">
               <Sel label="التاريخ" headers={walletBankHeaders} value={walletBankMap.date} onChange={v => setWalletBankMap(m => ({ ...m, date:v }))} />
               <Sel label="الإيضاحات / البيان" headers={walletBankHeaders} value={walletBankMap.desc} onChange={v => setWalletBankMap(m => ({ ...m, desc:v }))} />
@@ -7708,7 +10186,7 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
                 </button>
               )}
             </div>
-            <DropZone file={walletCashFile} fileCount={walletCashFileCount} onFiles={(files, append) => trackFileImport(() => loadWalletCash(files, append))} onClear={() => { setWalletCashFile(null); setWalletCashFileCount(0); setWalletCashHeaders([]); setWalletCashRows([]); setResults(null); }} headers={walletCashHeaders} rows={walletCashRows} />
+            <DropZone file={walletCashFile} fileCount={walletCashFileCount} onFiles={(files, append) => trackFileImport(signal => loadWalletCash(files, append, signal))} onClear={() => { setWalletCashFile(null); setWalletCashFileCount(0); setWalletCashHeaders([]); setWalletCashRows([]); setResults(null); }} headers={walletCashHeaders} rows={walletCashRows} />
             {walletCashHeaders.length > 0 && <div className="grid grid-cols-2 gap-2">
               <Sel label="التاريخ" headers={walletCashHeaders} value={walletCashMap.date} onChange={v => setWalletCashMap(m => ({ ...m, date:v }))} />
               <Sel label="البيان" headers={walletCashHeaders} value={walletCashMap.name} onChange={v => setWalletCashMap(m => ({ ...m, name:v }))} />
@@ -7764,7 +10242,7 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
                 </button>
               )}
             </div>
-            <DropZone file={jawwalBankFile} fileCount={jawwalBankFileCount} onFiles={(files, append) => trackFileImport(() => loadJawwalBank(files, append))} onClear={() => { setJawwalBankFile(null); setJawwalBankFileCount(0); setJawwalBankHeaders([]); setJawwalBankRows([]); setResults(null); }} headers={cleanedJawwalBankDataset.headers} rows={cleanedJawwalBankDataset.rows} />
+            <DropZone file={jawwalBankFile} fileCount={jawwalBankFileCount} onFiles={(files, append) => trackFileImport(signal => loadJawwalBank(files, append, signal))} onClear={() => { setJawwalBankFile(null); setJawwalBankFileCount(0); setJawwalBankHeaders([]); setJawwalBankRows([]); setResults(null); }} headers={cleanedJawwalBankDataset.headers} rows={cleanedJawwalBankDataset.rows} />
             {jawwalBankHeaders.length > 0 && <div className="grid grid-cols-2 gap-2">
               <Sel label="التاريخ" headers={jawwalBankHeaders} value={jawwalBankMap.date} onChange={v => setJawwalBankMap(m => ({ ...m, date:v }))} />
               <Sel label="بيانات المرسل (للمطابقة مع الفواتير)" headers={jawwalBankHeaders} value={jawwalBankMap.desc} onChange={v => setJawwalBankMap(m => ({ ...m, desc:v }))} />
@@ -7856,7 +10334,7 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
                 </button>
               )}
             </div>
-            <DropZone file={jawwalCashFile} fileCount={jawwalCashFileCount} onFiles={(files, append) => trackFileImport(() => loadJawwalCash(files, append))} onClear={() => { setJawwalCashFile(null); setJawwalCashFileCount(0); setJawwalCashHeaders([]); setJawwalCashRows([]); setResults(null); }} headers={jawwalCashHeaders} rows={jawwalCashRows} />
+            <DropZone file={jawwalCashFile} fileCount={jawwalCashFileCount} onFiles={(files, append) => trackFileImport(signal => loadJawwalCash(files, append, signal))} onClear={() => { setJawwalCashFile(null); setJawwalCashFileCount(0); setJawwalCashHeaders([]); setJawwalCashRows([]); setResults(null); }} headers={jawwalCashHeaders} rows={jawwalCashRows} />
             {jawwalCashHeaders.length > 0 && <div className="grid grid-cols-2 gap-2">
               <Sel label="التاريخ" headers={jawwalCashHeaders} value={jawwalCashMap.date} onChange={v => setJawwalCashMap(m => ({ ...m, date:v }))} />
               <Sel label="البيان" headers={jawwalCashHeaders} value={jawwalCashMap.name} onChange={v => setJawwalCashMap(m => ({ ...m, name:v }))} />
@@ -7939,7 +10417,7 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
                   <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-dashed bg-slate-50 px-3 py-3 text-xs hover:bg-slate-100">
                     <Upload className="h-4 w-4 text-blue-600" />
                     <span className="flex-1 truncate">{source?.fileName ?? "اختر ملفاً"}</span>
-                    <input type="file" multiple accept=".xlsx,.xls,.csv" className="hidden" onChange={(event) => { const files = Array.from(event.target.files ?? []); if (files.length) void trackFileImport(() => loadCustomSource(platform.id, slot, files)); event.currentTarget.value = ""; }} />
+                    <input type="file" multiple accept=".xlsx,.xls,.csv" className="hidden" onChange={(event) => { const files = Array.from(event.target.files ?? []); if (files.length) void trackFileImport(signal => loadCustomSource(platform.id, slot, files, signal)); event.currentTarget.value = ""; }} />
                   </label>
                   {source && <>
                     {source.rows.length > 0 && <button type="button" onClick={() => downloadCleanedSheet(source.fileName, source.headers, source.rows)} className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100"><Download className="h-3.5 w-3.5"/>تنزيل Excel منظف</button>}
@@ -8023,6 +10501,7 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
             <div className="flex gap-2 overflow-x-auto pb-1">
                {([
                  { id: "saved", label: "مؤكد", count: stats.saved, color: "text-green-700" },
+                 { id: "accountTypeDiff", label: "مؤكد باختلاف حسابات", count: stats.accountTypeDiff, color: "text-indigo-700" },
                  { id: "review", label: "مراجعة ★", count: stats.review, color: "text-amber-700" },
                  { id: "pending", label: "منتظر", count: stats.pending, color: "text-blue-700" },
                  { id: "manual", label: "يدوي", count: stats.manual, color: "text-orange-700" },
@@ -8043,7 +10522,7 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
             </div>
 
             <div className="border rounded-xl bg-card overflow-hidden">
-              <FilterBar search={resultSearch} onSearch={setResultSearch} type={resultType} onType={setResultType} minAmount={minAmount} onMinAmount={setMinAmount} maxAmount={maxAmount} onMaxAmount={setMaxAmount} />
+              <FilterBar search={resultSearch} onSearch={setResultSearch} type={resultType} onType={setResultType} accountChannel={resultAccountChannel} onAccountChannel={setResultAccountChannel} minAmount={minAmount} onMinAmount={setMinAmount} maxAmount={maxAmount} onMaxAmount={setMaxAmount} />
 
               {tab === "saved" && (
                 <>
@@ -8215,6 +10694,77 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
                 </>
               )}
 
+              {tab === "accountTypeDiff" && (
+                <div className="overflow-x-auto">
+                  <div className="flex items-center justify-between gap-3 border-b bg-indigo-50/70 px-4 py-3">
+                    <div>
+                      <h2 className="text-sm font-bold text-indigo-900">مؤكد باختلاف حسابات</h2>
+                      <p className="mt-1 text-xs text-indigo-700">الفواتير المؤكدة التي اختلف فيها حساب الفاتورة عن حساب الحوالة.</p>
+                    </div>
+                    <span className="rounded-full bg-white px-3 py-1 text-xs font-bold text-indigo-800">
+                      {visibleAccountTypeDiffRows.length} مطابقة
+                    </span>
+                  </div>
+                  <table className="w-full min-w-[1100px] text-sm">
+                    <thead>
+                      <tr className="bg-muted text-xs">
+                        <th className="px-3 py-2.5 text-right">الفاتورة / الحساب المسجل</th>
+                        <th className="px-3 py-2.5 text-right">الحوالة / القناة الواردة</th>
+                        <th className="px-3 py-2.5 text-right">المبلغ</th>
+                        <th className="px-3 py-2.5 text-right">التاريخ</th>
+                        <th className="px-3 py-2.5 text-right">المطابقة</th>
+                        <th className="px-3 py-2.5 text-right">الإجراء المقترح</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {visibleAccountTypeDiffRows.map((r: any) => (
+                        <tr key={r.savedMatch.id} className="border-t">
+                          <td className="px-3 py-2.5">
+                            <strong>{r.cashier.name}</strong>
+                            <div className="mt-1 text-[11px] text-indigo-700">حساب الفاتورة: {r.cashier.accountType || "غير محدد"}</div>
+                            <DefaultReferenceButton row={r.cashier} onOpen={handleOpenReference} />
+                          </td>
+                          <td className="px-3 py-2.5">
+                            {r.bank.description}
+                            <div className="mt-1 text-[11px] text-emerald-700">قناة الحوالة: {r.bank.accountType || "غير محدد"}</div>
+                            <DefaultReferenceButton row={r.bank} onOpen={handleOpenReference} />
+                          </td>
+                          <td className="px-3 py-2.5 font-mono font-bold text-green-700">{fmtNum(r.bank.rawAmount)} ₪</td>
+                          <td className="px-3 py-2.5 text-xs">
+                            فاتورة: {r.cashier.date || "—"}
+                            <div>حوالة: {r.bank.date || "—"}</div>
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <span className="rounded-lg border border-indigo-200 bg-indigo-50 px-2 py-1 text-xs font-semibold text-indigo-800">
+                              اختلاف الحسابات
+                            </span>
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <button
+                              type="button"
+                              onClick={() => void toggleCrossChannelTransfer(r.cashier, r.bank)}
+                              className="rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-bold text-indigo-800 hover:bg-indigo-100"
+                            >
+                              {crossChannelTransfers.some(item =>
+                               item.cashierKey === transactionKey(r.cashier)
+                               && item.bankKey === transactionKey(r.bank)
+                              ) ? "إلغاء ترحيل الفاتورة" : `ترحيل فاتورة إلى ${r.bank.accountType || "قناة الحوالة"}`}
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                      {!visibleAccountTypeDiffRows.length && (
+                        <tr>
+                          <td colSpan={6} className="py-10 text-center text-xs text-muted-foreground">
+                            لا توجد مطابقتات مؤكدة باختلاف حسابات.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
               {tab === "review" && (
                 <div className="p-4">
                   <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/70 p-3">
@@ -8241,6 +10791,7 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
                           const text = `${item.title ?? ""} ${item.detail ?? ""} ${item.cashier?.name ?? ""} ${item.bank?.description ?? ""} ${item.cashier?.ref ?? ""} ${item.bank?.ref ?? ""} ${item.cashier ? defaultReferenceForRow(item.cashier) : ""} ${item.bank ? defaultReferenceForRow(item.bank) : ""}`.toLowerCase();
                           return (!search || text.includes(search))
                             && (resultType === "all" || item.cashier?.type === resultType || item.bank?.type === resultType)
+                            && (resultAccountChannel === "all" || accountChannelKey(item.cashier?.accountType ?? "") === resultAccountChannel || accountChannelKey(item.bank?.accountType ?? "") === resultAccountChannel)
                             && (!minAmount || amount >= Number(minAmount))
                             && (!maxAmount || amount <= Number(maxAmount));
                         }).map(item => (
@@ -8725,6 +11276,7 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
                 {drawerOpen && drawerCashier && drawerOldBank && (
                   <MatchDrawer
                     mode={drawerMode}
+                    positionStorageKey={`taswiyah_match_drawer_position:${username.normalize("NFKC").trim().toLocaleLowerCase("en-US") || "default"}`}
                     cashier={drawerCashier}
                     oldBank={drawerOldBank}
                     nameSearch={drawerNameSearch}
@@ -8994,6 +11546,21 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
                       className="rounded-lg bg-amber-600 px-3 py-2 text-xs font-medium text-white disabled:opacity-40">
                       نقل المحدد إلى المعلّقات ({selectedNonReconBankKeys.size})
                     </button>
+                    {!!visibleMerchantRows.length && <>
+                      <button type="button" onClick={() => setSelectedNonReconBankKeys(new Set(visibleMerchantRows.map(({ bank }) => transactionKey(bank))))}
+                        disabled={!visibleMerchantRows.length}
+                        className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs disabled:opacity-40">
+                        تحديد حركات التجار ({visibleMerchantRows.length})
+                      </button>
+                      <button type="button" onClick={exportSelectedMerchantBankRows}
+                        className="rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-800 disabled:opacity-40">
+                        تنزيل Excel ({selectedMerchantBankRows.length || visibleMerchantRows.length})
+                      </button>
+                      <button type="button" onClick={() => void sendSelectedMerchantBankRowsToVisa()} disabled={!selectedMerchantBankRows.length}
+                        className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white disabled:opacity-40">
+                        نقل المحدد للتفويضات ({selectedMerchantBankRows.length})
+                      </button>
+                    </>}
                   </div>
                   {nonReconBankTypeFilter === "merchant" && (
                     <div className="grid gap-3 border-b bg-amber-50/60 px-4 py-3 text-xs sm:grid-cols-4">
@@ -9063,6 +11630,17 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
                       const suggestions = isExpanded ? getSuggestions(r.cashier, availableBanks, rejectedPairs, savedKeys, claimedNames, suggestionOwnerMap, nameAliases) : [];
                       const isFromHeld = !!r.cashier._fromHeld;
                       const visaNum = extractVisaNumber(r.cashier.rawName);
+                      const crossBank = uBankRows
+                        .map((bankRow: any) => bankRow.bank as BankRow)
+                        .find(bankRow =>
+                          Math.abs(bankRow.rawAmount - r.cashier.matchAmount) <= 0.01
+                          && accountChannelsDiffer(bankRow.accountType, r.cashier.accountType)
+                          && (!bankRow.date || !r.cashier.date || bankRow.date === r.cashier.date)
+                        );
+                      const crossProcessed = !!crossBank && crossChannelTransfers.some(item =>
+                        item.cashierKey === transactionKey(r.cashier)
+                        && item.bankKey === transactionKey(crossBank)
+                      );
                       return (
                         <React.Fragment key={i}>
                           <tr data-default-reference={defaultReferenceForRow(r.cashier)} className={`border-t transition-colors ${isExpanded ? "bg-blue-50" : isFromHeld ? "bg-purple-50/50 hover:bg-purple-50" : r.reason === "اختلاف في الاسم" ? "bg-amber-50/30 hover:bg-amber-50/60" : "hover:bg-muted/20"}`}>
@@ -9087,6 +11665,15 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
                             </td>
                             <td className="px-3 py-2.5">
                               <div className="flex flex-col gap-1">
+                                {crossBank && (
+                                  <button type="button"
+                                    onClick={() => void toggleCrossChannelTransfer(r.cashier, crossBank)}
+                                    className={`flex w-fit items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-bold ${crossProcessed ? "border-emerald-300 bg-emerald-50 text-emerald-800" : "border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100"}`}>
+                                    {crossProcessed
+                                      ? `تم ترحيلها إلى ${crossBank.accountType || "قناة الحوالة"}`
+                                      : `ترحيل فاتورة إلى ${crossBank.accountType || "قناة الحوالة"}`}
+                                  </button>
+                                )}
                                 <button onClick={() => handleHoldCashier(r.cashier)}
                                   title="علّق هذه الفاتورة لمطابقتها لاحقاً"
                                   className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-purple-50 text-purple-700 border border-purple-200 hover:bg-purple-100 transition-colors w-fit">
@@ -9191,6 +11778,17 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
                     {visibleUBankRows.map((r: any, i: number) => {
                       const typeColor = r.bank.type === "مدفوع" ? "text-red-600" : "text-green-600";
                       const isFromHeld = !!r.bank._fromHeld;
+                      const crossCashier = uCashierRows
+                        .map((cashierRow: any) => cashierRow.cashier as CashierRow)
+                        .find(cashierRow =>
+                          Math.abs(cashierRow.matchAmount - r.bank.rawAmount) <= 0.01
+                          && accountChannelsDiffer(cashierRow.accountType, r.bank.accountType)
+                          && (!cashierRow.date || !r.bank.date || cashierRow.date === r.bank.date)
+                        );
+                      const crossProcessed = !!crossCashier && crossChannelTransfers.some(item =>
+                        item.cashierKey === transactionKey(crossCashier)
+                        && item.bankKey === transactionKey(r.bank)
+                      );
                       return (
                         <tr key={i} data-default-reference={defaultReferenceForRow(r.bank)} className={`border-t transition-colors ${isFromHeld ? "bg-purple-50/50 hover:bg-purple-50" : "hover:bg-muted/20"}`}>
                           <td className="px-3 py-2.5 text-muted-foreground">
@@ -9205,6 +11803,16 @@ export default function App({ initialPage = "recon2", onSafeActivities, onNaviga
                             <span className={`px-1.5 py-0.5 rounded text-xs font-medium ${r.reason === "اختلاف في الاسم" ? "bg-amber-100 text-amber-800" : "bg-gray-100 text-gray-700"}`}>{r.reason}</span>
                           </td>
                           <td className="px-3 py-2.5">
+                            {crossCashier && (
+                              <button
+                                type="button"
+                                onClick={() => void toggleCrossChannelTransfer(crossCashier, r.bank)}
+                                className={`mb-2 flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-bold ${crossProcessed ? "border-emerald-300 bg-emerald-50 text-emerald-800" : "border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100"}`}>
+                                {crossProcessed
+                                  ? `تم النقل إلى ${crossCashier.accountType || "القناة الأصلية"}`
+                                  : `نقل فاتورة ${crossCashier.accountType || "القناة الأصلية"} إلى ${r.bank.accountType || "قناة الحوالة"}`}
+                              </button>
+                            )}
                             <button onClick={() => handleHoldBank(r.bank)}
                               title="علّق هذه الحوالة لمطابقتها لاحقاً"
                               className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-purple-50 text-purple-700 border border-purple-200 hover:bg-purple-100 transition-colors">
