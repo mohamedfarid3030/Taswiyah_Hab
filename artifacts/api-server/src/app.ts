@@ -1,4 +1,6 @@
 import express, { type Express } from "express";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import cors from "cors";
 import pinoHttp from "pino-http";
 import router from "./routes";
@@ -72,5 +74,24 @@ app.use(express.json({ limit: "512kb" }));
 app.use(express.urlencoded({ extended: true, limit: "100kb", parameterLimit: 100 }));
 
 app.use("/api", router);
+
+if (process.env.NODE_ENV === "production") {
+  const frontendDirectory = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../dist");
+  app.use(express.static(frontendDirectory));
+  app.use((request, response, next) => {
+    if (
+      request.method !== "GET"
+      || request.path === "/api"
+      || request.path.startsWith("/api/")
+      || path.extname(request.path)
+    ) {
+      next();
+      return;
+    }
+    response.sendFile(path.join(frontendDirectory, "index.html"), error => {
+      if (error) next(error);
+    });
+  });
+}
 
 export default app;

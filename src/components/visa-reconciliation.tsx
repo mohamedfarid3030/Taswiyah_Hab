@@ -225,6 +225,7 @@ export function VisaReconciliation({ username, onBack }: { username: string; onB
   const [sonyDraft, setSonyDraft] = useState({ date: localDateValue(), customer: "", card: "", amount: "", authorization: "" })
   const [authorizationDraft, setAuthorizationDraft] = useState({ date: localDateValue(), authorization: "", card: "", amount: "", bankReference: "" })
   const [selectedInvoiceIds, setSelectedInvoiceIds] = useState<Set<string>>(new Set())
+  const [selectedDeleteInvoiceIds, setSelectedDeleteInvoiceIds] = useState<Set<string>>(new Set())
   const [selectedSonyIds, setSelectedSonyIds] = useState<Set<string>>(new Set())
   const [selectedAuthorizationIds, setSelectedAuthorizationIds] = useState<Set<string>>(new Set())
   const [selectedLinkForAuthorizationId, setSelectedLinkForAuthorizationId] = useState("")
@@ -292,6 +293,14 @@ export function VisaReconciliation({ username, onBack }: { username: string; onB
     })()
     return () => { active = false }
   }, [])
+
+  useEffect(() => {
+    const invoiceIds = new Set(data.invoices.map(invoice => invoice.id))
+    setSelectedDeleteInvoiceIds(current => {
+      const next = new Set(Array.from(current).filter(id => invoiceIds.has(id)))
+      return next.size === current.size ? current : next
+    })
+  }, [data.invoices])
 
   const save = async (next: VisaData) => {
     setData(next)
@@ -693,6 +702,26 @@ export function VisaReconciliation({ username, onBack }: { username: string; onB
 
   const deleteAllDuplicateCandidates = () => {
     setKeptDuplicateIds(new Set())
+  }
+
+  const deleteInvoices = async (invoiceIds: Set<string>) => {
+    if (!invoiceIds.size) return
+    await save({
+      ...data,
+      invoices: data.invoices.filter(invoice => !invoiceIds.has(invoice.id)),
+      links: data.links.filter(link => !linkedInvoiceIds(link).some(id => invoiceIds.has(id))),
+      pendingMatches: data.pendingMatches.filter(match => !invoiceIds.has(match.invoiceId)),
+    })
+  }
+
+  const deleteSelectedInvoices = async () => {
+    const invoiceIds = new Set(data.invoices
+      .filter(invoice => selectedDeleteInvoiceIds.has(invoice.id))
+      .map(invoice => invoice.id))
+    if (!invoiceIds.size) return
+    if (!window.confirm(`هل تريد حذف الفواتير المحددة (${invoiceIds.size})؟ سيتم حذف روابط المطابقة المرتبطة بها أيضًا.`)) return
+    await deleteInvoices(invoiceIds)
+    setSelectedDeleteInvoiceIds(new Set())
   }
 
   const toggleDuplicateCandidate = (id: string) => {
@@ -1206,12 +1235,22 @@ export function VisaReconciliation({ username, onBack }: { username: string; onB
         {tab === "invoices" && (
           <div className="space-y-3">
             {data.invoices.length > 0 && (
-              <div className="flex justify-end">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                {selectedDeleteInvoiceIds.size > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void deleteSelectedInvoices()}
+                    className="flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-sm font-bold text-red-700 hover:bg-red-100"
+                  >
+                    <Trash2 className="h-4 w-4" />حذف المحدد ({selectedDeleteInvoiceIds.size.toLocaleString("ar")})
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
                     if (window.confirm("هل تريد حذف جميع الفواتير؟ سيتم حذف روابط مطابقة مرتبطة بها كذلك.")) {
                       void save({ ...data, invoices: [], links: [], pendingMatches: [] })
+                      setSelectedDeleteInvoiceIds(new Set())
                     }
                   }}
                   className="flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-sm font-bold text-red-700 hover:bg-red-100"
@@ -1236,7 +1275,7 @@ export function VisaReconciliation({ username, onBack }: { username: string; onB
                 </label>
               </div>
             </div>
-            <InvoiceTable data={data} filteredInvoices={filteredInvoices} sonyById={sonyById} authorizationById={authorizationById} invoiceStatus={invoiceStatus} invoiceConfirmedDate={invoiceConfirmedDate} search={search} setSearch={setSearch} dateFrom={invoiceDateFrom} setDateFrom={setInvoiceDateFrom} dateTo={invoiceDateTo} setDateTo={setInvoiceDateTo} statusFilter={invoiceStatusFilter} setStatusFilter={setInvoiceStatusFilter} onDelete={async id => save({ ...data, invoices: data.invoices.filter(row => row.id !== id), links: data.links.filter(link => !linkContainsInvoice(link, id)), pendingMatches: data.pendingMatches.filter(match => match.invoiceId !== id) })} />
+            <InvoiceTable data={data} filteredInvoices={filteredInvoices} sonyById={sonyById} authorizationById={authorizationById} invoiceStatus={invoiceStatus} invoiceConfirmedDate={invoiceConfirmedDate} search={search} setSearch={setSearch} dateFrom={invoiceDateFrom} setDateFrom={setInvoiceDateFrom} dateTo={invoiceDateTo} setDateTo={setInvoiceDateTo} statusFilter={invoiceStatusFilter} setStatusFilter={setInvoiceStatusFilter} selectedDeleteInvoiceIds={selectedDeleteInvoiceIds} onToggleDeleteSelection={id => toggleSelectedId(setSelectedDeleteInvoiceIds, id)} onDelete={id => deleteInvoices(new Set([id]))} />
           </div>
           </div>
         )}
@@ -1647,7 +1686,7 @@ function MatchFiltersPanel({
 }
 
 function InvoiceTable({
-  data, filteredInvoices, sonyById, authorizationById, invoiceStatus, invoiceConfirmedDate, search, setSearch, dateFrom, setDateFrom, dateTo, setDateTo, statusFilter, setStatusFilter, onDelete,
+  data, filteredInvoices, sonyById, authorizationById, invoiceStatus, invoiceConfirmedDate, search, setSearch, dateFrom, setDateFrom, dateTo, setDateTo, statusFilter, setStatusFilter, selectedDeleteInvoiceIds, onToggleDeleteSelection, onDelete,
 }: {
   data: VisaData
   filteredInvoices: VisaInvoice[]
@@ -1663,6 +1702,8 @@ function InvoiceTable({
   setDateTo: (value: string) => void
   statusFilter: InvoiceStatusFilter
   setStatusFilter: (value: InvoiceStatusFilter) => void
+  selectedDeleteInvoiceIds: Set<string>
+  onToggleDeleteSelection: (id: string) => void
   onDelete: (id: string) => Promise<void>
 }) {
   return (
@@ -1683,7 +1724,7 @@ function InvoiceTable({
           </select>
         </label>
       </div>
-      <TableShell headers={["رقم الفاتورة", "التاريخ", "الزبون", "البطاقة", "المبلغ", "سوني", "تفويض", "الحالة", ""]}>
+      <TableShell headers={["تحديد", "رقم الفاتورة", "التاريخ", "الزبون", "البطاقة", "المبلغ", "سوني", "تفويض", "الحالة", ""]}>
         {filteredInvoices.map(invoice => {
           const links = data.links.filter(link => linkContainsInvoice(link, invoice.id))
           const sonyAmount = links.reduce((sum, link) =>
@@ -1695,6 +1736,15 @@ function InvoiceTable({
           const confirmedDate = invoiceConfirmedDate(invoice)
           return (
             <tr key={invoice.id}>
+              <td className="px-3 py-3">
+                <input
+                  type="checkbox"
+                  checked={selectedDeleteInvoiceIds.has(invoice.id)}
+                  onChange={() => onToggleDeleteSelection(invoice.id)}
+                  aria-label={`تحديد الفاتورة ${invoice.number} للحذف`}
+                  className="h-4 w-4"
+                />
+              </td>
               <td className="whitespace-nowrap px-3 py-3 font-semibold">{invoice.number}</td>
               <td className="whitespace-nowrap px-3 py-3">{invoice.date}</td>
               <td className="px-3 py-3">{invoice.customer || "-"}</td>
@@ -1711,7 +1761,7 @@ function InvoiceTable({
             </tr>
           )
         })}
-        {!filteredInvoices.length && <tr><td colSpan={9} className="px-3 py-10 text-center text-slate-400">لا توجد فواتير</td></tr>}
+        {!filteredInvoices.length && <tr><td colSpan={10} className="px-3 py-10 text-center text-slate-400">لا توجد فواتير</td></tr>}
       </TableShell>
     </div>
   )
