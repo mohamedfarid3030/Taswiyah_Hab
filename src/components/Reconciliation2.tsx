@@ -6,6 +6,7 @@ import { centralStorageEnabled, centralStorageGet, centralStorageSet, isCentralA
 import { clearStageASourceFiles, saveStageASourceFiles } from "../lib/stage-a-source-files";
 import { fetchStoredFile } from "../lib/central-storage";
 import { cleanStatementText, removeStatementBalances, type StatementCell } from "../lib/account-statement-processor";
+import { appendUniqueRows } from "../lib/append-unique-rows";
 import { useGlobalLoading } from "./global-loading";
 import type { ViewId } from "./app-sidebar";
 import type { DashboardDesign } from "../lib/dashboard-design";
@@ -479,6 +480,7 @@ export interface StageAResult {
   issue: string;
   category: string;
   categoryIssue: string;
+  transferredTo?: "B" | "C";
 }
 
 export interface StageASummary {
@@ -513,6 +515,15 @@ interface StageAInvoiceFileSnapshot {
   rows: Record<string, unknown>[];
   map: { name: string; paidAmount: string; receivedAmount: string; accountType: string; date: string; registrationTime: string; reference: string; userId: string };
   swap: boolean;
+}
+
+interface StageAUpdateDialogState {
+  sourceName: string;
+  kind: "database" | "invoice";
+  headers: string[];
+  oldRows: Record<string, unknown>[];
+  newRows: Record<string, unknown>[];
+  results: StageAResult[] | null;
 }
 
 function cleanStageAName(value: string): string {
@@ -680,6 +691,9 @@ function StageAPlatform({ onBack, onTransferToB, onTransferVisaToC, onSafeActivi
   const [showDatabaseInvoices, setShowDatabaseInvoices] = useState(false);
   const [databaseInvoicePage, setDatabaseInvoicePage] = useState(1);
   const [transferDestinationDialog, setTransferDestinationDialog] = useState<{ label: string; results: StageAResult[] } | null>(null);
+  const [updateDialog, setUpdateDialog] = useState<StageAUpdateDialogState | null>(null);
+  const [updateDialogTab, setUpdateDialogTab] = useState<"new" | "old" | "matches">("new");
+  const [pendingUpdateRun, setPendingUpdateRun] = useState(false);
   const stageADataLoaded = useRef(false);
 
   useEffect(() => {
@@ -737,25 +751,41 @@ function StageAPlatform({ onBack, onTransferToB, onTransferVisaToC, onSafeActivi
   }, [results, databaseSummary, databaseFileName, databaseHeaders, databaseRows, databaseMap, removeRepeatedHeaders,
     invoiceFileNames, invoiceFileCounts, invoiceFileSnapshots, invoiceHeaders, invoiceRows, invoiceMaps, invoiceSwaps, invoiceRemoveRepeatedHeaders, customInvoicePlatforms]);
 
-  const loadDatabase = async (file: File) => {
-    setDatabaseFile(file); setDatabaseFileName(file.name); setError(null);
+  const loadDatabase = async (file: File, append = false) => {
+    setDatabaseFile(file);
+    setError(null);
     try {
-      await saveStageASourceFiles("stageA", "database", [file]);
+      await saveStageASourceFiles("stageA", "database", [file], append);
       const parsed = parseSheet(await readFileBuf(file));
-      setDatabaseHeaders(parsed.headers); setDatabaseRows(parsed.rows);
+      const previousHeaders = append ? databaseHeaders : [];
+      const previousRows = append ? databaseRows : [];
+      const headers = Array.from(new Set([...previousHeaders, ...parsed.headers]));
+      const { rows: newRows, addedCount } = appendUniqueRows(previousHeaders, previousRows, parsed.rows);
+      const rows = [...previousRows, ...newRows];
+      setDatabaseFileName(append && databaseFileName ? `${databaseFileName} + ${file.name}` : file.name);
+      setDatabaseHeaders(headers);
+      setDatabaseRows(rows);
+      const detectOrKeep = (key: keyof typeof databaseMap, detected: string) =>
+        append && headers.includes(databaseMap[key]) ? databaseMap[key] : detected;
       setDatabaseMap({
-        name: autoDetect(parsed.headers, ["اسم الزبون", "اسم العميل", "customer", "client", "name", "اسم"]),
-        amount: autoDetect(parsed.headers, ["مدفوع بالكارد", "مدفوع بالكرت", "card paid", "card payment"]) || autoDetect(parsed.headers, HINTS.debit) || autoDetect(parsed.headers, ["amount", "مبلغ"]),
-        invoiceTotal: autoDetect(parsed.headers, ["مبلغ الفاتورة", "اجمالي الفاتورة", "إجمالي الفاتورة", "invoice total", "total"]),
-        cashAmount: autoDetect(parsed.headers, ["مدفوع نقدا", "مدفوع نقداً", "نقدا", "cash paid", "cash"]),
-        checkAmount: autoDetect(parsed.headers, ["مدفوع بشيك", "قيمة الشيك", "الشيك", "check paid", "check"]),
-        debtAmount: autoDetect(parsed.headers, ["مبلغ الحساب", "المتبقي", "الدين", "الرصيد المستحق", "balance due", "due"]),
-        userId: autoDetect(parsed.headers, ["user id", "userid", "user number", "رقم المستخدم", "معرف المستخدم", "رقم الكاشير", "المستخدم"]),
-        date: autoDetect(parsed.headers, ["التاريخ", "تاريخ الفاتورة", "invoice date", "date"]),
-        registrationTime: autoDetect(parsed.headers, ["الساعة", "وقت التسجيل", "وقت الفاتورة", "time", "timestamp"]),
-        customerNumber: autoDetect(parsed.headers, ["رقم الزبون", "رقم العميل", "customer number", "customer id", "client id"]),
-        invoiceNumber: autoDetect(parsed.headers, ["رقم الفاتورة", "رقم الفاتوره", "invoice number", "invoice no", "invoice id"])
+        name: detectOrKeep("name", autoDetect(headers, ["اسم الزبون", "اسم العميل", "customer", "client", "name", "اسم"])),
+        amount: detectOrKeep("amount", autoDetect(headers, ["مدفوع بالكارد", "مدفوع بالكرت", "card paid", "card payment"]) || autoDetect(headers, HINTS.debit) || autoDetect(headers, ["amount", "مبلغ"])),
+        invoiceTotal: detectOrKeep("invoiceTotal", autoDetect(headers, ["مبلغ الفاتورة", "اجمالي الفاتورة", "إجمالي الفاتورة", "invoice total", "total"])),
+        cashAmount: detectOrKeep("cashAmount", autoDetect(headers, ["مدفوع نقدا", "مدفوع نقداً", "نقدا", "cash paid", "cash"])),
+        checkAmount: detectOrKeep("checkAmount", autoDetect(headers, ["مدفوع بشيك", "قيمة الشيك", "الشيك", "check paid", "check"])),
+        debtAmount: detectOrKeep("debtAmount", autoDetect(headers, ["مبلغ الحساب", "المتبقي", "الدين", "الرصيد المستحق", "balance due", "due"])),
+        userId: detectOrKeep("userId", autoDetect(headers, ["user id", "userid", "user number", "رقم المستخدم", "معرف المستخدم", "رقم الكاشير", "المستخدم"])),
+        date: detectOrKeep("date", autoDetect(headers, ["التاريخ", "تاريخ الفاتورة", "invoice date", "date"])),
+        registrationTime: detectOrKeep("registrationTime", autoDetect(headers, ["الساعة", "وقت التسجيل", "وقت الفاتورة", "time", "timestamp"])),
+        customerNumber: detectOrKeep("customerNumber", autoDetect(headers, ["رقم الزبون", "رقم العميل", "customer number", "customer id", "client id"])),
+        invoiceNumber: detectOrKeep("invoiceNumber", autoDetect(headers, ["رقم الفاتورة", "رقم الفاتوره", "invoice number", "invoice no", "invoice id"]))
       });
+      if (append) {
+        setError(`تم تحديث قاعدة البيانات: إضافة ${addedCount} فاتورة جديدة وتجاوز ${parsed.rows.length - addedCount} فاتورة موجودة.`);
+        setUpdateDialog({ sourceName: "قاعدة البيانات", kind: "database", headers, oldRows: previousRows, newRows, results: null });
+        setUpdateDialogTab("new");
+        setPendingUpdateRun(true);
+      }
     } catch (e) { setError((e as Error).message); }
   };
 
@@ -769,6 +799,9 @@ function StageAPlatform({ onBack, onTransferToB, onTransferVisaToC, onSafeActivi
       const previousHeaders = append ? invoiceHeaders[source] ?? [] : [];
       const previousRows = append ? invoiceRows[source] ?? [] : [];
       const parsed = await parseInvoiceFiles(files, previousHeaders);
+      const { rows: newRows, addedCount } = append
+        ? appendUniqueRows(previousHeaders, previousRows, parsed.rows)
+        : { rows: parsed.rows, addedCount: parsed.rows.length };
       if (!append && previousRows.length && invoiceFileNames[source]) {
         const snapshot: StageAInvoiceFileSnapshot = {
           fileName: invoiceFileNames[source],
@@ -784,20 +817,32 @@ function StageAPlatform({ onBack, onTransferToB, onTransferVisaToC, onSafeActivi
       setInvoiceFileNames(previous => ({ ...previous, [source]: fileName }));
       setInvoiceFileCounts(previous => ({ ...previous, [source]: (append ? previous[source] ?? 0 : 0) + files.length }));
       setInvoiceHeaders(previous => ({ ...previous, [source]: parsed.headers }));
-      setInvoiceRows(previous => ({ ...previous, [source]: [...previousRows, ...parsed.rows] }));
+      setInvoiceRows(previous => ({ ...previous, [source]: [...previousRows, ...newRows] }));
       const invoiceColumns = detectInvoiceFileColumns(parsed.headers);
-      setInvoiceMaps(previous => ({ ...previous, [source]: {
-        ...previous[source],
-        ...invoiceColumns,
-        paidAmount: invoiceColumns.paidAmount || autoDetect(parsed.headers, ["amount", "مبلغ"]),
-        accountType: autoDetect(parsed.headers, HINTS.accountType) || previous[source]?.accountType || "",
-        userId: autoDetect(parsed.headers, ["user id", "userid", "user number", "رقم المستخدم", "معرف المستخدم", "رقم الكاشير", "المستخدم"]) || previous[source]?.userId || "",
-        date: autoDetect(parsed.headers, HINTS.date) || previous[source]?.date || "",
-        registrationTime: autoDetect(parsed.headers, ["الساعة", "وقت التسجيل", "وقت الفاتورة", "time", "timestamp"]) || previous[source]?.registrationTime || "",
-        reference: autoDetect(parsed.headers, HINTS.authNum) || previous[source]?.reference || "",
-      } }));
-      setInvoiceSwaps(previous => ({ ...previous, [source]: true }));
-      setError(`تمت معالجة ${files.length} ملف${files.length > 1 ? "ات" : ""}: اكتشاف صف العناوين وتنظيف الترويسات والأرصدة وتجهيز ${previousRows.length + parsed.rows.length} صفاً.`);
+      setInvoiceMaps(current => {
+        const existing = current[source] ?? { ...invoiceMapDefaults };
+        const detectOrKeep = (column: keyof typeof invoiceMapDefaults, detected: string) =>
+          append && parsed.headers.includes(existing[column]) ? existing[column] : detected;
+        return { ...current, [source]: {
+          name: detectOrKeep("name", invoiceColumns.name),
+          paidAmount: detectOrKeep("paidAmount", invoiceColumns.paidAmount || autoDetect(parsed.headers, ["amount", "مبلغ"])),
+          receivedAmount: detectOrKeep("receivedAmount", invoiceColumns.receivedAmount),
+          accountType: detectOrKeep("accountType", autoDetect(parsed.headers, HINTS.accountType)),
+          userId: detectOrKeep("userId", autoDetect(parsed.headers, ["user id", "userid", "user number", "رقم المستخدم", "معرف المستخدم", "رقم الكاشير", "المستخدم"])),
+          date: detectOrKeep("date", autoDetect(parsed.headers, HINTS.date)),
+          registrationTime: detectOrKeep("registrationTime", autoDetect(parsed.headers, ["الساعة", "وقت التسجيل", "وقت الفاتورة", "time", "timestamp"])),
+          reference: detectOrKeep("reference", autoDetect(parsed.headers, HINTS.authNum)),
+        } };
+      });
+      if (!append) setInvoiceSwaps(previous => ({ ...previous, [source]: true }));
+      setError(append
+        ? `تم تحديث الكشف: إضافة ${addedCount} حركة جديدة وتجاوز ${parsed.rows.length - addedCount} حركة موجودة، والإجمالي ${previousRows.length + addedCount} صفاً.`
+        : `تمت معالجة ${files.length} ملف${files.length > 1 ? "ات" : ""}: اكتشاف صف العناوين وتنظيف الترويسات والأرصدة وتجهيز ${addedCount} صفاً.`);
+      if (append) {
+        setUpdateDialog({ sourceName: invoiceFileNames[source] || source, kind: "invoice", headers: parsed.headers, oldRows: previousRows, newRows, results: null });
+        setUpdateDialogTab("new");
+        setPendingUpdateRun(true);
+      }
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -884,11 +929,22 @@ function StageAPlatform({ onBack, onTransferToB, onTransferVisaToC, onSafeActivi
     void clearStageASourceFiles("stageA").catch(cause => console.error("تعذر حذف ملفات الجلسة المؤقتة للمرحلة A:", cause));
   };
 
-  const runStageA = () => {
-    if (!databaseRows.length || !databaseMap.name || !databaseMap.amount) { setError("ارفع ملف قاعدة البيانات وحدد عمود الاسم والمبلغ أولاً"); return; }
+  const runStageA = (): StageAResult[] => {
+    if (!databaseRows.length || !databaseMap.name || !databaseMap.amount) {
+      setError("ارفع ملف قاعدة البيانات وحدد عمود الاسم والمبلغ أولاً");
+      return results;
+    }
     const available = databaseRows.map((row, index) => ({ row, index, used: false }));
     const parseStageAAmount = (value: unknown) => Number.parseFloat(String(value ?? "").replace(/[٫٬]/g, match => match === "٫" ? "." : "").replace(/,/g, "")) || 0;
+    const previousByKey = new Map(results.map(result => [`${result.source}:${result.id}`, result]));
     const output: StageAResult[] = [];
+    for (const previous of results.filter(result => result.matched)) {
+      const databaseMatch = available.find(item => !item.used &&
+        stageANameKey(String(item.row[databaseMap.name] ?? "")) === stageANameKey(previous.databaseName) &&
+        Math.abs(parseStageAAmount(item.row[databaseMap.amount]) - previous.databaseAmount) <= 0.01);
+      if (databaseMatch) databaseMatch.used = true;
+      output.push(previous);
+    }
     const databaseInvoices: StageADatabaseInvoice[] = databaseRows.map(row => {
       const invoiceTotal = parseStageAAmount(row[databaseMap.invoiceTotal]);
       const cashAmount = parseStageAAmount(row[databaseMap.cashAmount]);
@@ -916,6 +972,8 @@ function StageAPlatform({ onBack, onTransferToB, onTransferVisaToC, onSafeActivi
     sources.forEach(({ key: source, label: sourceLabel }) => {
       const map = invoiceMaps[source];
       (invoiceRows[source] || []).forEach((invoice, index) => {
+      const previous = previousByKey.get(`${sourceLabel}:${index}`);
+      if (previous?.matched) return;
         const originalName = String(map.name ? invoice[map.name] : "").trim();
         const name = cleanStageAName(originalName);
         const paidAmount = parseStageAAmount(map.paidAmount ? invoice[map.paidAmount] : 0);
@@ -952,7 +1010,8 @@ function StageAPlatform({ onBack, onTransferToB, onTransferVisaToC, onSafeActivi
           registrationTime: databaseCandidate ? String(databaseCandidate.row[databaseMap.registrationTime] ?? "") : String(map.registrationTime ? invoice[map.registrationTime] ?? "" : ""),
           customerNumber: databaseCandidate ? String(databaseCandidate.row[databaseMap.customerNumber] ?? "") : "",
           invoiceNumber: databaseCandidate ? String(databaseCandidate.row[databaseMap.invoiceNumber] ?? "") : String(map.reference ? invoice[map.reference] ?? "" : ""),
-          accountType: String(map.accountType ? invoice[map.accountType] : "").trim(), invoice, matched: !!match, issue, ...classification
+          accountType: String(map.accountType ? invoice[map.accountType] : "").trim(), invoice, matched: !!match, issue, ...classification,
+          transferredTo: previous?.transferredTo,
         });
       });
     });
@@ -972,7 +1031,14 @@ function StageAPlatform({ onBack, onTransferToB, onTransferVisaToC, onSafeActivi
       invoiceFileNames, invoiceHeaders, invoiceRows, invoiceMaps, invoiceSwaps, invoiceRemoveRepeatedHeaders, customInvoicePlatforms,
     });
     setError(null);
+    return output;
   };
+  useEffect(() => {
+    if (!pendingUpdateRun) return;
+    setPendingUpdateRun(false);
+    const updatedResults = runStageA();
+    setUpdateDialog(previous => previous ? { ...previous, results: updatedResults } : previous);
+  }, [pendingUpdateRun, databaseRows, databaseMap, invoiceRows, invoiceMaps, invoiceSwaps, customInvoicePlatforms, results]);
 
   const exportStageA = () => {
     if (!results.length) return;
@@ -1015,6 +1081,44 @@ function StageAPlatform({ onBack, onTransferToB, onTransferVisaToC, onSafeActivi
   };
   const rejectSelectedResults = () => {
     setResults(previous => previous.map(item => selectedResultIds.has(resultKey(item)) ? { ...item, matched: false, issue: "تم رفضها يدوياً" } : item));
+    setSelectedResultIds(new Set());
+  };
+  const clearStageAInvoiceSource = (source: string, label: string) => {
+    if (!window.confirm(`إلغاء ملف وترحيل فواتير ${label}؟`)) return;
+    setInvoiceFiles(previous => ({ ...previous, [source]: null }));
+    setInvoiceFileNames(previous => ({ ...previous, [source]: "" }));
+    setInvoiceFileCounts(previous => ({ ...previous, [source]: 0 }));
+    setInvoiceHeaders(previous => ({ ...previous, [source]: [] }));
+    setInvoiceRows(previous => ({ ...previous, [source]: [] }));
+    setInvoiceMaps(previous => ({ ...previous, [source]: { ...invoiceMapDefaults } }));
+    setInvoiceSwaps(previous => ({ ...previous, [source]: true }));
+    setSelectedResultIds(previous => new Set());
+    setResults(previous => previous.filter(result =>
+      result.source !== label &&
+      !label.includes(result.source) &&
+      !result.source.includes(label.replace(/^ملف فواتير\s*/, "").replace(/^فواتير\s*/, ""))
+    ));
+    setError(`تم إلغاء فواتير ${label}. يمكنك رفع ملف جديد لها الآن.`);
+  };
+  const clearAllStageAInvoices = () => {
+    if (!window.confirm("إلغاء كل فواتير المنصات وإزالة نتائجها؟")) return;
+    ["bank", "wallet", "visa", "jawwal", ...customInvoicePlatforms.map(platform => platform.id)].forEach(source => {
+      setInvoiceFiles(previous => ({ ...previous, [source]: null }));
+      setInvoiceFileNames(previous => ({ ...previous, [source]: "" }));
+      setInvoiceFileCounts(previous => ({ ...previous, [source]: 0 }));
+      setInvoiceHeaders(previous => ({ ...previous, [source]: [] }));
+      setInvoiceRows(previous => ({ ...previous, [source]: [] }));
+      setInvoiceMaps(previous => ({ ...previous, [source]: { ...invoiceMapDefaults } }));
+      setInvoiceSwaps(previous => ({ ...previous, [source]: true }));
+    });
+    setResults([]);
+    setSelectedResultIds(new Set());
+    setError("تم إلغاء كل فواتير المنصات. ارفع ملفاً جديداً لكل منصة تريد معالجتها.");
+  };
+  const clearSelectedStageAInvoices = () => {
+    if (!selectedResultIds.size) return;
+    if (!window.confirm(`إلغاء ${selectedResultIds.size} فاتورة محددة من نتائج المطابقة؟`)) return;
+    setResults(previous => previous.filter(result => !selectedResultIds.has(resultKey(result))));
     setSelectedResultIds(new Set());
   };
 
@@ -1074,11 +1178,14 @@ function StageAPlatform({ onBack, onTransferToB, onTransferVisaToC, onSafeActivi
 
   const matchedActionsPanel = results.length > 0 && <div className="rounded-xl border border-green-200 bg-green-50/40 p-3"><div className="mb-2 flex flex-wrap items-center gap-2"><strong className="text-xs text-green-800">المطابقات وإجراءاتها</strong><input value={matchedSearch} onChange={event => setMatchedSearch(event.target.value)} placeholder="بحث المطابقات بالاسم أو المبلغ" className="min-w-56 flex-1 rounded border bg-white px-2 py-1.5 text-[11px]" /><span className="text-xs text-green-700">{visibleMatchedResults.length} مطابقة</span></div><div className="space-y-2">{visibleMatchedResults.map(result => <div key={`matched-${resultKey(result)}`} className="flex flex-wrap items-center gap-2 rounded-lg border border-green-100 bg-white p-2"><input type="checkbox" checked={selectedMatchedIds.has(resultKey(result))} onChange={() => setSelectedMatchedIds(previous => { const next = new Set(previous); const key = resultKey(result); if (next.has(key)) next.delete(key); else next.add(key); return next; })} /><span className="min-w-44 flex-1 text-xs font-medium">{result.originalName}<span className="mr-2 text-slate-500">{fmtNum(result.amount)}</span></span><span className="text-[11px] text-green-700">↔ {result.databaseName} ({fmtNum(result.databaseAmount)})</span><select value={databaseRows.findIndex(row => String(row[databaseMap.name] ?? "") === result.databaseName && Number.parseFloat(String(row[databaseMap.amount] ?? "").replace(/,/g, "")) === result.databaseAmount)} onChange={event => replaceMatchedDatabase(result, event.target.value)} className="max-w-36 rounded border px-2 py-1 text-[10px]"><option value="-1">اختيار شخص آخر</option>{databaseRows.map((row, index) => <option key={index} value={index}>{String(row[databaseMap.name] ?? "")} · {String(row[databaseMap.amount] ?? "")}</option>)}</select><button onClick={() => rejectMatched(result)} className="rounded border border-red-200 bg-red-50 px-2 py-1 text-[10px] text-red-700">✕ رفض</button><button onClick={() => deleteMatchedPair(result)} className="rounded border border-slate-300 bg-slate-100 px-2 py-1 text-[10px] text-slate-700">حذف الاثنين</button></div>)}</div></div>;
 
-  const selectionPanel = results.length > 0 && <div className="rounded-xl border border-slate-200 bg-white p-3"><div className="mb-2 flex flex-wrap items-center gap-2"><strong className="text-xs">إجراءات الفواتير</strong><span className="text-xs text-slate-500">محدد: {selectedResultIds.size}</span><input value={resultNameSearch} onChange={event => setResultNameSearch(event.target.value)} placeholder="بحث بالاسم أو البيان" className="min-w-48 flex-1 rounded border px-2 py-1.5 text-[11px]" /><input value={resultAmountSearch} onChange={event => setResultAmountSearch(event.target.value)} placeholder="بحث بالمبلغ" inputMode="decimal" className="w-28 rounded border px-2 py-1.5 text-[11px]" /></div><div className="space-y-2">{visibleActionResults.map(result => <div key={resultKey(result)} className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-100 bg-slate-50 p-2"><input type="checkbox" checked={selectedResultIds.has(resultKey(result))} onChange={() => toggleResultSelection(result)} /><span className="min-w-48 flex-1 text-xs font-medium">{result.originalName}<span className="mr-2 text-slate-500">{fmtNum(result.amount)}</span></span><button onClick={() => updateResultStatus(result, true)} className="rounded border border-green-200 bg-green-50 px-2 py-1 text-[10px] text-green-700">اعتماد</button><button onClick={() => updateResultStatus(result, false)} className="rounded border border-red-200 bg-red-50 px-2 py-1 text-[10px] text-red-700">رفض</button><button onClick={() => { onTransferToB([result], databaseSummary); setSelectedResultIds(previous => { const next = new Set(previous); next.delete(resultKey(result)); return next; }); }} className="rounded bg-emerald-600 px-2 py-1 text-[10px] text-white">نقل B</button><button onClick={() => { onTransferVisaToC([result]); setSelectedResultIds(previous => { const next = new Set(previous); next.delete(resultKey(result)); return next; }); }} className="rounded bg-amber-600 px-2 py-1 text-[10px] text-white">نقل C</button></div>)}</div></div>;
+  const selectionPanel = results.length > 0 && <div className="rounded-xl border border-slate-200 bg-white p-3"><div className="mb-2 flex flex-wrap items-center gap-2"><strong className="text-xs">إجراءات الفواتير</strong><span className="text-xs text-slate-500">محدد: {selectedResultIds.size}</span><input value={resultNameSearch} onChange={event => setResultNameSearch(event.target.value)} placeholder="بحث بالاسم أو البيان" className="min-w-48 flex-1 rounded border px-2 py-1.5 text-[11px]" /><input value={resultAmountSearch} onChange={event => setResultAmountSearch(event.target.value)} placeholder="بحث بالمبلغ" inputMode="decimal" className="w-28 rounded border px-2 py-1.5 text-[11px]" /></div><div className="space-y-2">{visibleActionResults.map(result => <div key={resultKey(result)} className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-100 bg-slate-50 p-2"><input type="checkbox" checked={selectedResultIds.has(resultKey(result))} onChange={() => toggleResultSelection(result)} /><span className="min-w-48 flex-1 text-xs font-medium">{result.originalName}<span className="mr-2 text-slate-500">{fmtNum(result.amount)}</span></span><button onClick={() => updateResultStatus(result, true)} className="rounded border border-green-200 bg-green-50 px-2 py-1 text-[10px] text-green-700">اعتماد</button><button onClick={() => updateResultStatus(result, false)} className="rounded border border-red-200 bg-red-50 px-2 py-1 text-[10px] text-red-700">رفض</button><button onClick={() => { transferToB([result]); setSelectedResultIds(previous => { const next = new Set(previous); next.delete(resultKey(result)); return next; }); }} className="rounded bg-emerald-600 px-2 py-1 text-[10px] text-white">نقل B</button><button onClick={() => { transferToC([result]); setSelectedResultIds(previous => { const next = new Set(previous); next.delete(resultKey(result)); return next; }); }} className="rounded bg-amber-600 px-2 py-1 text-[10px] text-white">نقل C</button></div>)}</div></div>;
 
   const renderInvoice = (source: string, label: string) => (
     <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-[0_4px_12px_rgba(30,64,175,0.08)]">
-      <h3 className="text-sm font-bold text-slate-800">{label}</h3>
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-sm font-bold text-slate-800">{label}</h3>
+        {(invoiceFileNames[source] || invoiceRows[source]?.length > 0) && <button type="button" onClick={() => clearStageAInvoiceSource(source, label)} className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] font-medium text-red-700 hover:bg-red-100">إلغاء ملف {label}</button>}
+      </div>
       {!!invoiceHeaders[source].length && (
         <label className="flex w-fit cursor-pointer items-center gap-2 text-xs text-slate-600">
           <input type="checkbox" checked={invoiceSwaps[source]} onChange={event => setInvoiceSwaps(prev => ({ ...prev, [source]: event.target.checked }))} className="rounded" />
@@ -1091,7 +1198,7 @@ function StageAPlatform({ onBack, onTransferToB, onTransferVisaToC, onSafeActivi
         <div className="flex flex-wrap items-center gap-3">
           <label className="flex items-center gap-2 text-xs text-slate-600"><input type="checkbox" checked={invoiceRemoveRepeatedHeaders[source] ?? true} onChange={event => setInvoiceRemoveRepeatedHeaders(prev => ({ ...prev, [source]: event.target.checked }))} />إزالة الترويسات المكررة</label>
           <button type="button" onClick={() => processInvoiceHeaders(source)} disabled={invoiceProcessing[source]} className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-50">معالجة الملف وإزالة الترويسات والأرصدة</button>
-          <label className={`cursor-pointer rounded-lg border px-3 py-2 text-xs font-medium hover:bg-slate-50 ${invoiceProcessing[source] ? "pointer-events-none opacity-50" : ""}`}>إضافة ملف للدمج<input type="file" multiple accept=".xlsx,.xls,.csv" disabled={invoiceProcessing[source]} className="hidden" onChange={event => { const files = Array.from(event.currentTarget.files ?? []); if (files.length) void loadInvoices(source, files, true); event.currentTarget.value = ""; }} /></label>
+          <label className={`cursor-pointer rounded-lg border px-3 py-2 text-xs font-medium hover:bg-slate-50 ${invoiceProcessing[source] ? "pointer-events-none opacity-50" : ""}`}>تحديث الكشف (إضافة الجديد فقط)<input type="file" multiple accept=".xlsx,.xls,.csv" disabled={invoiceProcessing[source]} className="hidden" onChange={event => { const files = Array.from(event.currentTarget.files ?? []); if (files.length) void loadInvoices(source, files, true); event.currentTarget.value = ""; }} /></label>
           <button type="button" onClick={() => exportInvoiceSheet(source)} className="rounded-lg bg-emerald-50 px-3 py-2 text-xs font-medium text-emerald-700 hover:bg-emerald-100"><Download className="ml-1 inline h-3.5 w-3.5" />تنزيل Excel منظف</button>
           {!!invoiceFileSnapshots[source]?.length && <div className="relative">
             <button type="button" onClick={() => setShowInvoiceSnapshots(previous => ({ ...previous, [source]: !previous[source] }))} className="rounded-lg border bg-slate-50 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100"><RotateCcw className="ml-1 inline h-3.5 w-3.5" />استرجاع ملف سابق ({invoiceFileSnapshots[source].length})</button>
@@ -1119,12 +1226,37 @@ function StageAPlatform({ onBack, onTransferToB, onTransferVisaToC, onSafeActivi
     </div>
   );
 
+  const markTransferred = (invoices: StageAResult[], destination: "B" | "C") => {
+    const transferredKeys = new Set(invoices.map(result => resultKey(result)));
+    setResults(previous => previous.map(result => transferredKeys.has(resultKey(result))
+      ? { ...result, transferredTo: destination }
+      : result));
+  };
+  const transferToB = (invoices: StageAResult[]) => {
+    onTransferToB(invoices, databaseSummary);
+    markTransferred(invoices, "B");
+  };
+  const transferToC = (invoices: StageAResult[]) => {
+    onTransferVisaToC(invoices);
+    markTransferred(invoices, "C");
+  };
   const requestStageATransfer = (mode: "matched" | "matched-and-selected" | "all") => {
-    const candidates = results.filter(result => mode === "all"
+    const candidates = results.filter(result => !result.transferredTo && (mode === "all"
       || (mode === "matched" && result.matched)
-      || (mode === "matched-and-selected" && (result.matched || selectedResultIds.has(resultKey(result)))));
+      || (mode === "matched-and-selected" && (result.matched || selectedResultIds.has(resultKey(result))))));
     setTransferDestinationDialog({
       label: mode === "all" ? "كل نتائج منصة A" : mode === "matched" ? "المطابقات" : "المطابقات والفواتير المحددة",
+      results: candidates,
+    });
+  };
+  const requestStageASourceTransfer = (source: string) => {
+    const candidates = results.filter(result => !result.transferredTo && result.matched && result.source === source);
+    if (!candidates.length) {
+      setError(`لا توجد فواتير مطابقة لترحيلها من ${source}.`);
+      return;
+    }
+    setTransferDestinationDialog({
+      label: `فواتير ${source}`,
       results: candidates,
     });
   };
@@ -1161,6 +1293,7 @@ function StageAPlatform({ onBack, onTransferToB, onTransferVisaToC, onSafeActivi
       <div className="flex items-center justify-between"><h2 className="text-base font-bold text-slate-800">ملف قاعدة البيانات</h2><span className="rounded-full bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-700">المصدر الأساسي للفرز</span></div>
       <DropZone file={databaseFile} rowCount={databaseRows.length} onFile={loadDatabase} onClear={() => { setDatabaseFile(null); setDatabaseFileName(""); setDatabaseHeaders([]); setDatabaseRows([]); }} />
       {!databaseFile && databaseFileName && <p className="text-xs text-emerald-700">بيانات الملف المستعادة: {databaseFileName}</p>}
+      {!!databaseRows.length && <label className="inline-flex cursor-pointer items-center rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-semibold text-blue-800 hover:bg-blue-100">إضافة كشف تحديث (الفواتير الجديدة فقط)<input type="file" accept=".xlsx,.xls,.csv" className="hidden" onChange={event => { const file = event.currentTarget.files?.[0]; if (file) void loadDatabase(file, true); event.currentTarget.value = ""; }} /></label>}
       {!!databaseHeaders.length && <>
         <div className="flex flex-wrap items-center gap-3">
           <label className="flex items-center gap-2 text-xs text-slate-700"><input type="checkbox" checked={removeRepeatedHeaders} onChange={event => setRemoveRepeatedHeaders(event.target.checked)} />إزالة صفوف الترويسة المكررة</label>
@@ -1181,6 +1314,7 @@ function StageAPlatform({ onBack, onTransferToB, onTransferVisaToC, onSafeActivi
         </div>
       </>}
     </div>
+    <div className="flex justify-end"><button type="button" onClick={clearAllStageAInvoices} className="rounded-lg border border-red-300 bg-red-50 px-4 py-2 text-xs font-medium text-red-800 hover:bg-red-100">إلغاء كل ملفات الفواتير ونتائجها</button></div>
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">{renderInvoice("bank", "ملف فواتير بنك فلسطين")}{renderInvoice("wallet", "ملف فواتير بال بي")}{renderInvoice("jawwal", "ملف فواتير جوال بي")}{renderInvoice("visa", "ملف فواتير الفيزا")}{customInvoicePlatforms.map(platform => <div key={platform.id}>{renderInvoice(platform.id, `فواتير ${platform.name}`)}<button type="button" onClick={() => setCustomInvoicePlatforms(items => items.filter(item => item.id !== platform.id))} className="mt-1 rounded px-2 py-1 text-xs text-red-700 hover:bg-red-50">حذف المنصة</button></div>)}</div>
     <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white p-3"><input value={newInvoicePlatformName} onChange={event => setNewInvoicePlatformName(event.target.value)} placeholder="اسم منصة إضافية" className="min-w-48 flex-1 rounded-lg border px-3 py-2 text-sm" /><button type="button" onClick={addCustomInvoicePlatform} disabled={!newInvoicePlatformName.trim()} className="rounded-lg bg-slate-800 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-900 disabled:opacity-50">إضافة منصة</button></div>
     {paginationControls}
@@ -1201,9 +1335,21 @@ function StageAPlatform({ onBack, onTransferToB, onTransferVisaToC, onSafeActivi
         <div className="flex flex-wrap items-center gap-1"><strong className="ml-3">نتائج الفرز</strong>{([["all", "الكل"], ["matched", "المطابق"], ["unmatched", "غير المطابق"], ["wallet", "محفظة"], ["جوال بي", "جوال بي"], ["visa", "فيزا"]] as const).map(([value, label]) => <button key={value} onClick={() => setResultFilter(value)} className={`rounded-lg px-2.5 py-1.5 text-xs ${resultFilter === value ? "bg-blue-600 text-white" : "bg-white text-slate-600 hover:bg-blue-50"}`}>{label}</button>)}</div>
         <div className="flex flex-wrap items-center gap-2"><span className="text-xs text-slate-500">مطابق: {results.filter(result => result.matched).length} · غير مطابق: {results.filter(result => !result.matched).length} · المحدد: {selectedResultIds.size}</span>
           <button onClick={selectUnmatchedStageAResults} disabled={!results.some(result => !result.matched)} className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-800 disabled:opacity-40">تحديد كل غير المطابق</button>
-          <button onClick={() => requestStageATransfer("matched")} disabled={!results.some(result => result.matched)} className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-40">ترحيل المطابق ({results.filter(result => result.matched).length})</button>
-          <button onClick={() => requestStageATransfer("matched-and-selected")} disabled={!results.some(result => result.matched || selectedResultIds.has(resultKey(result)))} className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40">ترحيل المطابق والمحدد</button>
-          <button onClick={() => requestStageATransfer("all")} className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700">ترحيل الكل ({results.length})</button>
+          <button onClick={() => requestStageATransfer("matched")} disabled={!results.some(result => result.matched && !result.transferredTo)} className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-40">ترحيل المطابق الجديد ({results.filter(result => result.matched && !result.transferredTo).length})</button>
+          <button onClick={() => requestStageATransfer("matched-and-selected")} disabled={!results.some(result => !result.transferredTo && (result.matched || selectedResultIds.has(resultKey(result))))} className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40">ترحيل المطابق والمحدد</button>
+          <button onClick={() => requestStageATransfer("all")} className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700">ترحيل غير المرحّل ({results.filter(result => !result.transferredTo).length})</button>
+          {[
+            "بنك فلسطين",
+            "بال بي",
+            "جوال بي",
+            "فيزا",
+            ...customInvoicePlatforms.map(platform => platform.name),
+          ].filter((source, index, sources) => sources.indexOf(source) === index).map(source => {
+            const count = results.filter(result => result.source === source && result.matched && !result.transferredTo).length;
+            if (!count) return null;
+            return <button key={source} type="button" onClick={() => requestStageASourceTransfer(source)} className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700">ترحيل فواتير {source} ({count})</button>;
+          })}
+          {selectedResultIds.size > 0 && <button onClick={clearSelectedStageAInvoices} className="rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-xs font-medium text-red-800">إلغاء الفواتير المحددة ({selectedResultIds.size})</button>}
           {selectedResultIds.size > 0 && <button onClick={clearAllStageASelection} className="rounded-lg border px-3 py-1.5 text-xs">إلغاء التحديد</button>}
         </div>
       </div>
@@ -1220,8 +1366,8 @@ function StageAPlatform({ onBack, onTransferToB, onTransferVisaToC, onSafeActivi
         <h2 className="text-lg font-bold">اختيار وجهة الترحيل</h2>
         <p className="mt-2 text-sm text-slate-600">سيتم ترحيل {transferDestinationDialog.results.length} فاتورة من {transferDestinationDialog.label}. اختر المنصة:</p>
         <div className="mt-5 flex flex-wrap gap-2">
-          <button type="button" onClick={() => { onTransferToB(transferDestinationDialog.results, databaseSummary); clearAllStageASelection(); setTransferDestinationDialog(null); }} className="flex-1 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700">منصة B</button>
-          <button type="button" onClick={() => { onTransferVisaToC(transferDestinationDialog.results); clearAllStageASelection(); setTransferDestinationDialog(null); }} className="flex-1 rounded-lg bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-amber-700">منصة C</button>
+          <button type="button" onClick={() => { transferToB(transferDestinationDialog.results); clearAllStageASelection(); setTransferDestinationDialog(null); }} className="flex-1 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700">منصة B</button>
+          <button type="button" onClick={() => { transferToC(transferDestinationDialog.results); clearAllStageASelection(); setTransferDestinationDialog(null); }} className="flex-1 rounded-lg bg-amber-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-amber-700">منصة C</button>
           <button type="button" onClick={() => setTransferDestinationDialog(null)} className="rounded-lg border px-4 py-2.5 text-sm">إلغاء</button>
         </div>
       </section>
@@ -1246,6 +1392,63 @@ function StageAPlatform({ onBack, onTransferToB, onTransferVisaToC, onSafeActivi
           </div>
           <footer className="flex items-center justify-center gap-3 border-t p-3 text-xs"><button type="button" onClick={() => setDatabaseInvoicePage(page => Math.max(1, page - 1))} disabled={databaseInvoicePage <= 1} className="rounded border px-3 py-1.5 disabled:opacity-40">السابق</button><span>صفحة {Math.min(databaseInvoicePage, databaseInvoicePageCount)} من {databaseInvoicePageCount}</span><button type="button" onClick={() => setDatabaseInvoicePage(page => Math.min(databaseInvoicePageCount, page + 1))} disabled={databaseInvoicePage >= databaseInvoicePageCount} className="rounded border px-3 py-1.5 disabled:opacity-40">التالي</button></footer>
         </section>
+    </div>}
+    {updateDialog && <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/60 p-3" role="dialog" aria-modal="true" aria-label="ملخص تحديث الفواتير">
+      <section className="flex max-h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+        <header className="flex items-start justify-between gap-3 border-b p-4">
+          <div>
+            <h2 className="text-lg font-black">ملخص تحديث {updateDialog.sourceName}</h2>
+            <p className="mt-1 text-xs text-slate-600">الجديدة: {updateDialog.newRows.length} · القديمة الموجودة: {updateDialog.oldRows.length}</p>
+          </div>
+          <button type="button" onClick={() => setUpdateDialog(null)} aria-label="إغلاق ملخص التحديث" className="rounded-lg p-2 hover:bg-slate-100"><X className="h-5 w-5" /></button>
+        </header>
+        <nav className="flex flex-wrap gap-2 border-b bg-slate-50 p-3">
+          {([
+            ["new", `الفواتير الجديدة (${updateDialog.newRows.length})`],
+            ["old", `الفواتير القديمة (${updateDialog.oldRows.length})`],
+            ["matches", `المطابقة (${updateDialog.results?.filter(result => result.matched).length ?? "…"}/${updateDialog.results?.length ?? "…" })`],
+          ] as const).map(([tab, label]) => <button key={tab} type="button" onClick={() => setUpdateDialogTab(tab)} className={`rounded-lg px-3 py-2 text-xs font-semibold ${updateDialogTab === tab ? "bg-blue-700 text-white" : "border bg-white text-slate-700 hover:bg-blue-50"}`}>{label}</button>)}
+        </nav>
+        {updateDialogTab === "matches" ? updateDialog.results === null
+          ? <div className="flex min-h-48 items-center justify-center text-sm text-slate-500">جارٍ إعادة فحص المطابقات القديمة والجديدة...</div>
+          : <div className="min-h-0 flex-1 overflow-auto p-3">
+            {!updateDialog.results.length
+              ? <div className="rounded-xl border border-slate-200 p-6 text-center text-sm text-slate-500">لا توجد نتائج مطابقة أو غير مطابقة لعرضها.</div>
+              : <table className="w-full min-w-[900px] text-xs">
+                <thead className="sticky top-0 bg-slate-100"><tr>{["النوع", "حالة السجل", "بيان الفاتورة", "مبلغها", "الزبون في قاعدة البيانات", "مبلغ قاعدة البيانات", "حالة المطابقة"].map(label => <th key={label} className="p-2 text-right">{label}</th>)}</tr></thead>
+                <tbody>{updateDialog.results.map(result => {
+                  const isNewInvoice = updateDialog.kind === "invoice" && updateDialog.newRows.includes(result.invoice);
+                  const isNewDatabaseInvoice = updateDialog.kind === "database" && updateDialog.newRows.some(row =>
+                    String(row[databaseMap.name] ?? "") === result.databaseName &&
+                    Math.abs(toNum(row[databaseMap.amount]) - result.databaseAmount) <= 0.01 &&
+                    (!databaseMap.invoiceNumber || !row[databaseMap.invoiceNumber] ||
+                      String(row[databaseMap.invoiceNumber]) === result.invoiceNumber),
+                  );
+                  const isNew = isNewInvoice || isNewDatabaseInvoice;
+                  return <tr key={`${result.source}:${result.id}`} className="border-t">
+                    <td className="p-2">{result.source}</td>
+                    <td className="p-2"><span className={`rounded-full px-2 py-1 ${isNew ? "bg-blue-100 text-blue-800" : "bg-slate-100 text-slate-700"}`}>{isNew ? "جديد" : "قديم"}</span></td>
+                    <td className="p-2">{result.originalName || "—"}</td>
+                    <td className="p-2 font-mono">{fmtNum(result.amount)}</td>
+                    <td className="p-2">{result.databaseName || "—"}</td>
+                    <td className="p-2 font-mono">{result.databaseName ? fmtNum(result.databaseAmount) : "—"}</td>
+                    <td className={`p-2 font-semibold ${result.matched ? "text-emerald-700" : "text-red-700"}`}>{result.matched ? "مطابق" : `غير مطابق · ${result.issue || result.categoryIssue || "بحاجة لمراجعة"}`}</td>
+                  </tr>;
+                })}</tbody>
+              </table>}
+          </div>
+          : <div className="min-h-0 flex-1 overflow-auto p-3">
+            {(updateDialogTab === "new" ? updateDialog.newRows : updateDialog.oldRows).length
+              ? <table className="w-full min-w-[700px] text-xs">
+                <thead className="sticky top-0 bg-slate-100"><tr>{updateDialog.headers.slice(0, 10).map(header => <th key={header} className="p-2 text-right">{header}</th>)}</tr></thead>
+                <tbody>{(updateDialogTab === "new" ? updateDialog.newRows : updateDialog.oldRows).map((row, index) => <tr key={index} className="border-t">
+                  {updateDialog.headers.slice(0, 10).map(header => <td key={header} className="max-w-64 truncate p-2" title={String(row[header] ?? "")}>{String(row[header] ?? "—")}</td>)}
+                </tr>)}</tbody>
+              </table>
+              : <div className="rounded-xl border border-slate-200 p-6 text-center text-sm text-slate-500">لا توجد فواتير في هذا التبويب.</div>}
+          </div>}
+        <footer className="flex justify-end border-t p-3"><button type="button" onClick={() => setUpdateDialog(null)} className="rounded-lg bg-slate-800 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-900">إغلاق</button></footer>
+      </section>
     </div>}
   </div></div>;
 }
@@ -1336,7 +1539,7 @@ function stageBTransferAccountType(transfer: StageBTransfer): string {
   return transfer.accountType || transfer.type;
 }
 
-function StageBPlatform({ invoices, onBack, onTransferVisaToC, onSafeActivities, onOpenInvoiceReference, initialFile }: { invoices: StageAResult[]; onBack: () => void; onTransferVisaToC: (results: StageAResult[]) => void; onSafeActivities?: (activities: string[]) => void; onOpenInvoiceReference?: (invoice: StageAResult) => boolean; initialFile?: ProjectSourceFile }) {
+function StageBPlatform({ invoices, onBack, onTransferVisaToC, onCancelTransfer, onSafeActivities, onOpenInvoiceReference, initialFile }: { invoices: StageAResult[]; onBack: () => void; onTransferVisaToC: (results: StageAResult[]) => void; onCancelTransfer?: (results: StageAResult[]) => void; onSafeActivities?: (activities: string[]) => void; onOpenInvoiceReference?: (invoice: StageAResult) => boolean; initialFile?: ProjectSourceFile }) {
   const emptyMap = useMemo(() => ({ name: "", amount: "", paidAmount: "", receivedAmount: "", accountType: "", userId: "", date: "" }), []);
   const [files, setFiles] = useState<Record<string, File | null>>({ invoiceBank: null, transferBank: null, invoiceWallet: null, transferWallet: null, transferJawwal: null });
   const [headers, setHeaders] = useState<Record<string, string[]>>({ invoiceBank: [], transferBank: [], invoiceWallet: [], transferWallet: [], transferJawwal: [] });
@@ -1364,6 +1567,7 @@ function StageBPlatform({ invoices, onBack, onTransferVisaToC, onSafeActivities,
   const [error, setError] = useState<string | null>(null);
   const [stageBPage, setStageBPage] = useState(1);
   const [showSettings, setShowSettings] = useState(false);
+  const [cancelSelectedIds, setCancelSelectedIds] = useState<Set<string>>(new Set());
   const [amountTolerancePercent, setAmountTolerancePercent] = useState(0.5);
   const [removeRepeatedInvoiceHeaders, setRemoveRepeatedInvoiceHeaders] = useState(true);
   const [stageBAccountFilter, setStageBAccountFilter] = useState("all");
@@ -1879,8 +2083,37 @@ function StageBPlatform({ invoices, onBack, onTransferVisaToC, onSafeActivities,
     </div>}
     <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 text-sm leading-6 text-emerald-900">تتم المطابقة على أساس المبلغ والاسم معًا. عند الترحيل من A تظهر خانة حوالات لكل منصة رُحّلت فواتيرها، بما فيها بنك فلسطين وبال بي وجوال بي والمنصات الإضافية. نوع الحساب يُحدد من المنصة التي رُحّلت منها الفاتورة.</div>
     {invoices.length > 0 && <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
-      <div><strong>فواتير المرحلة B</strong><div className="mt-1 text-xs">يمكنك نقل كل الفواتير إلى منصة C بصرف النظر عن تصنيفها الأصلي.</div></div>
-      <button onClick={() => onTransferVisaToC(invoices)} className="rounded-lg bg-amber-600 px-4 py-2 text-xs font-medium text-white hover:bg-amber-700">ترحيل كل الفواتير إلى C ({invoices.length})</button>
+      <div><strong>فواتير المرحلة B</strong><div className="mt-1 text-xs">حدد منصة أو مجموعة فواتير لإلغاء الترحيل، ثم عد إلى المرحلة A وارفع ملفاً جديداً.</div></div>
+      <div className="flex flex-wrap gap-2">
+        {["بنك فلسطين", "بال بي", "جوال بي"].map(source => {
+          const count = invoices.filter(invoice => invoice.source === source).length;
+          return count > 0 ? <button key={source} onClick={() => {
+            const removed = invoices.filter(invoice => invoice.source === source);
+            if (window.confirm(`إلغاء ترحيل ${removed.length} فاتورة من ${source}؟`)) onCancelTransfer?.(removed);
+          }} className="rounded-lg border border-red-200 bg-white px-3 py-2 text-xs font-medium text-red-700">إلغاء {source} ({count})</button> : null;
+        })}
+        <button onClick={() => {
+          if (window.confirm(`إلغاء ترحيل كل ${invoices.length} فاتورة والعودة للمرحلة A؟`)) onCancelTransfer?.(invoices);
+        }} className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs font-medium text-red-800">إلغاء كل الترحيلات ({invoices.length})</button>
+        <button onClick={() => onTransferVisaToC(invoices)} className="rounded-lg bg-amber-600 px-4 py-2 text-xs font-medium text-white hover:bg-amber-700">ترحيل كل الفواتير إلى C ({invoices.length})</button>
+      </div>
+      <div className="w-full space-y-1 rounded-lg border border-slate-200 bg-white p-2">
+        {invoices.slice(0, 50).map(invoice => {
+          const key = `${invoice.source}-${invoice.id}-${invoice.invoiceNumber}-${invoice.originalName}`;
+          return <label key={key} className="flex items-center gap-2 text-xs text-slate-700">
+            <input type="checkbox" checked={cancelSelectedIds.has(key)} onChange={() => setCancelSelectedIds(previous => {
+              const next = new Set(previous);
+              if (next.has(key)) next.delete(key); else next.add(key);
+              return next;
+            })} />
+            <span className="flex-1">{invoice.source} — {invoice.originalName} — {fmtNum(invoice.amount)}</span>
+          </label>;
+        })}
+        {cancelSelectedIds.size > 0 && <button onClick={() => {
+          const removed = invoices.filter(invoice => cancelSelectedIds.has(`${invoice.source}-${invoice.id}-${invoice.invoiceNumber}-${invoice.originalName}`));
+          if (window.confirm(`إلغاء ترحيل ${removed.length} فاتورة محددة؟`)) onCancelTransfer?.(removed);
+        }} className="mt-2 rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-xs text-red-800">إلغاء الفواتير المحددة ({cancelSelectedIds.size})</button>}
+      </div>
     </div>}
     {error && <div className="rounded-lg bg-red-100 p-3 text-sm text-red-800">{error}</div>}
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -2056,7 +2289,7 @@ function StageDPlatform({ matches, pending, onBack }: { matches: StageCMatch[]; 
   </div>;
 }
 
-function StageCPlatform({ invoices, pendingBankInputs, onBack, onTransferToD, onTransferToB, onSafeActivities, initialFile }: { invoices: StageAResult[]; pendingBankInputs: StageDBankInput[]; onBack: () => void; onTransferToD?: (matches: StageCMatch[], pending: StageDBankInput[]) => void; onTransferToB: (invoices: StageAResult[]) => void; onSafeActivities?: (activities: string[]) => void; initialFile?: ProjectSourceFile }) {
+function StageCPlatform({ invoices, pendingBankInputs, onBack, onTransferToD, onTransferToB, onCancelTransfer, onSafeActivities, initialFile }: { invoices: StageAResult[]; pendingBankInputs: StageDBankInput[]; onBack: () => void; onTransferToD?: (matches: StageCMatch[], pending: StageDBankInput[]) => void; onTransferToB: (invoices: StageAResult[]) => void; onCancelTransfer?: (results: StageAResult[]) => void; onSafeActivities?: (activities: string[]) => void; initialFile?: ProjectSourceFile }) {
   const [file, setFile] = useState<File | null>(null);
   const [sonyFileName, setSonyFileName] = useState("");
   const [headers, setHeaders] = useState<string[]>([]);
@@ -2300,7 +2533,22 @@ function StageCPlatform({ invoices, pendingBankInputs, onBack, onTransferToD, on
       </div>
     </div>
     <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">{invoices.length ? `تم ترحيل ${invoices.length} فاتورة من A.` : `${effectiveInvoices.length} فاتورة جاهزة من الملف المرفوع مباشرة.`} تتم المطابقة برقم الفيزا المكوّن من 4 أرقام والمبلغ، ويُحفظ رقم التفويض من صف سوني نفسه.</div>
-    {invoices.length > 0 && <div className="flex justify-end"><button type="button" onClick={() => onTransferToB(invoices)} className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700">ترحيل فواتير منصة C إلى B ({invoices.length})</button></div>}
+    {invoices.length > 0 && <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 p-3">
+      <span className="text-xs text-red-800">إلغاء الترحيل يسمح بإعادة رفع ملف فاتورة وإسناده من جديد في المرحلة A.</span>
+      <div className="flex flex-wrap gap-2">
+        {["بنك فلسطين", "بال بي", "جوال بي"].map(source => {
+          const count = invoices.filter(invoice => invoice.source === source).length;
+          return count > 0 ? <button key={source} type="button" onClick={() => {
+            const removed = invoices.filter(invoice => invoice.source === source);
+            if (window.confirm(`إلغاء ترحيل ${removed.length} فاتورة من ${source}؟`)) onCancelTransfer?.(removed);
+          }} className="rounded-lg border border-red-200 bg-white px-3 py-2 text-xs font-medium text-red-700">إلغاء {source} ({count})</button> : null;
+        })}
+        <button type="button" onClick={() => {
+          if (window.confirm(`إلغاء ترحيل كل ${invoices.length} فاتورة والعودة للمرحلة A؟`)) onCancelTransfer?.(invoices);
+        }} className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs font-medium text-red-800">إلغاء الكل ({invoices.length})</button>
+        <button type="button" onClick={() => onTransferToB(invoices)} className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700">ترحيل فواتير منصة C إلى B ({invoices.length})</button>
+      </div>
+    </div>}
     {error && <div className="rounded-lg bg-red-100 p-3 text-sm text-red-800">{error}</div>}
     {!invoices.length && <div className="rounded-xl border border-slate-200 bg-white p-4">
       <h2 className="mb-3 text-sm font-bold">ملف فواتير الفيزا (إذا لم تُرحّل من A)</h2>
@@ -3056,14 +3304,24 @@ export default function Reconciliation2({ onBack, onStageAToMain, onStageBToMain
     }} onTransferVisaToC={results => { setStageCInvoices(results); setStagePage("stageC"); }} /><ProjectSourceFileLauncher files={projectSourceFiles.filter(item => item.stage === "stageA")} onOpen={openProjectFile} /></>;
   }
   if (stagePage === "stageB") {
-    return <><StageBPlatform initialFile={projectFileToOpen?.stage === "stageB" ? projectFileToOpen : undefined} invoices={stageBInvoices} onBack={() => { setProjectFileToOpen(null); setStagePage("hub"); }} onSafeActivities={onSafeActivities} onOpenInvoiceReference={onOpenInvoiceReference} onTransferVisaToC={results => openTransferDialog(results, "B")} /><ProjectSourceFileLauncher files={projectSourceFiles.filter(item => item.stage === "stageB")} onOpen={openProjectFile} /><StageTransferDialog dialog={transferDialog} onCancel={() => setTransferDialog(null)} onTransferToB={invoices => { setStageBInvoices(previous => [...previous, ...invoices]); setStagePage("stageB"); setTransferDialog(null); }} onTransferToC={invoices => { setStageCInvoices(previous => [...previous, ...invoices]); setStagePage("stageC"); setTransferDialog(null); }} /></>;
+    return <><StageBPlatform initialFile={projectFileToOpen?.stage === "stageB" ? projectFileToOpen : undefined} invoices={stageBInvoices} onBack={() => { setProjectFileToOpen(null); setStagePage("hub"); }} onSafeActivities={onSafeActivities} onOpenInvoiceReference={onOpenInvoiceReference} onTransferVisaToC={results => openTransferDialog(results, "B")} onCancelTransfer={removed => {
+      const removedKeys = new Set(removed.map(invoice => `${invoice.source}-${invoice.id}-${invoice.invoiceNumber}-${invoice.originalName}`));
+      setStageBInvoices(previous => previous.filter(invoice => !removedKeys.has(`${invoice.source}-${invoice.id}-${invoice.invoiceNumber}-${invoice.originalName}`)));
+      setProjectFileToOpen(null);
+      setStagePage("stageA");
+    }} /><ProjectSourceFileLauncher files={projectSourceFiles.filter(item => item.stage === "stageB")} onOpen={openProjectFile} /><StageTransferDialog dialog={transferDialog} onCancel={() => setTransferDialog(null)} onTransferToB={invoices => { setStageBInvoices(previous => [...previous, ...invoices]); setStagePage("stageB"); setTransferDialog(null); }} onTransferToC={invoices => { setStageCInvoices(previous => [...previous, ...invoices]); setStagePage("stageC"); setTransferDialog(null); }} /></>;
   }
   if (stagePage === "stageC") {
     const stageDBankInputs = [
       ...initialStageDBankInputs,
       ...pendingVisaBank.map(item => ({ id: item.id, description: item.bankDesc, amount: item.amount, date: item.date }))
     ];
-    return <><StageCPlatform initialFile={projectFileToOpen?.stage === "stageC" ? projectFileToOpen : undefined} invoices={stageCInvoices} pendingBankInputs={stageDBankInputs} onBack={() => { setProjectFileToOpen(null); setStagePage("hub"); }} onTransferToB={invoices => openTransferDialog(invoices, "C")} onSafeActivities={onSafeActivities} onTransferToD={(matches, pending) => { setStageDMatches(matches); setStageDPending(pending); setStagePage("stageD"); }} /><ProjectSourceFileLauncher files={projectSourceFiles.filter(item => item.stage === "stageC")} onOpen={openProjectFile} /><StageTransferDialog dialog={transferDialog} onCancel={() => setTransferDialog(null)} onTransferToB={invoices => { setStageBInvoices(previous => [...previous, ...invoices]); setStagePage("stageB"); setTransferDialog(null); }} onTransferToC={invoices => { setStageCInvoices(previous => [...previous, ...invoices]); setStagePage("stageC"); setTransferDialog(null); }} /></>;
+    return <><StageCPlatform initialFile={projectFileToOpen?.stage === "stageC" ? projectFileToOpen : undefined} invoices={stageCInvoices} pendingBankInputs={stageDBankInputs} onBack={() => { setProjectFileToOpen(null); setStagePage("hub"); }} onTransferToB={invoices => openTransferDialog(invoices, "C")} onCancelTransfer={removed => {
+      const removedKeys = new Set(removed.map(invoice => `${invoice.source}-${invoice.id}-${invoice.invoiceNumber}-${invoice.originalName}`));
+      setStageCInvoices(previous => previous.filter(invoice => !removedKeys.has(`${invoice.source}-${invoice.id}-${invoice.invoiceNumber}-${invoice.originalName}`)));
+      setProjectFileToOpen(null);
+      setStagePage("stageA");
+    }} onSafeActivities={onSafeActivities} onTransferToD={(matches, pending) => { setStageDMatches(matches); setStageDPending(pending); setStagePage("stageD"); }} /><ProjectSourceFileLauncher files={projectSourceFiles.filter(item => item.stage === "stageC")} onOpen={openProjectFile} /><StageTransferDialog dialog={transferDialog} onCancel={() => setTransferDialog(null)} onTransferToB={invoices => { setStageBInvoices(previous => [...previous, ...invoices]); setStagePage("stageB"); setTransferDialog(null); }} onTransferToC={invoices => { setStageCInvoices(previous => [...previous, ...invoices]); setStagePage("stageC"); setTransferDialog(null); }} /></>;
   }
   if (stagePage === "stageD") {
     return <StageDPlatform matches={stageDMatches} pending={stageDPending} onBack={() => setStagePage("stageC")} />;

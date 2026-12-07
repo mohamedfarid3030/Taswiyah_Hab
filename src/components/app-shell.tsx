@@ -21,6 +21,7 @@ import { FuelManagement } from "./fuel-management"
 import { EmployeePayroll } from "./employee-payroll"
 import { TransfersManagement } from "./transfers-management"
 import { CashboxFinance } from "./cashbox-finance"
+import { CashVouchers } from "./cash-vouchers"
 import { SalesInvoice } from "./sales-invoice"
 import { ProductTemplateTool } from "./product-template-tool"
 import { ProductComparisonTool } from "./product-comparison-tool"
@@ -39,6 +40,7 @@ const VIEW_LABELS: Record<ViewId, string> = {
   attendance: "الحضور والانصراف",
   transfers: "منصة الحوالات",
   cashbox: "الصندوق المالي",
+  cashVouchers: "سندات القبض والصرف",
   salesInvoice: "منصة الفواتير",
   visaReconciliation: "مطابقة الفيزا",
   productTemplate: "تجهيز ملف المنتجات",
@@ -65,6 +67,15 @@ const VIEW_LABELS: Record<ViewId, string> = {
   adminUsers: "إدارة المستخدمين",
   profile: "الملف الشخصي",
   settings: "الإعدادات",
+}
+
+function isViewId(value: string | null): value is ViewId {
+  return value !== null && Object.prototype.hasOwnProperty.call(VIEW_LABELS, value)
+}
+
+function initialViewFromLocation(): ViewId {
+  const requestedView = new URLSearchParams(window.location.search).get("view")
+  return isViewId(requestedView) ? requestedView : "recon"
 }
 
 function removeTypedSafetyCommandPrefix(target: EventTarget | null, typedPrefix: string) {
@@ -636,8 +647,8 @@ export function AppShell() {
   const [centralAuthError, setCentralAuthError] = useState("")
   const [centralStorageError, setCentralStorageError] = useState("")
   const [customerPolicyError, setCustomerPolicyError] = useState("")
-  const [view, setView] = useState<ViewId>("recon")
-  const [sidebarActiveView, setSidebarActiveView] = useState<ViewId>("recon")
+  const [view, setView] = useState<ViewId>(initialViewFromLocation)
+  const [sidebarActiveView, setSidebarActiveView] = useState<ViewId>(initialViewFromLocation)
   const [viewRefreshVersions, setViewRefreshVersions] = useState<Partial<Record<ViewId, number>>>({})
   const [dashboardDesign, setDashboardDesign] = useState<DashboardDesign>(() => {
     const stored = localStorage.getItem(DASHBOARD_DESIGN_STORAGE_KEY)
@@ -961,6 +972,9 @@ export function AppShell() {
     if (nextView === view || alreadySelected) {
       setViewRefreshVersions(current => ({ ...current, [nextView]: (current[nextView] ?? 0) + 1 }))
     }
+    const url = new URL(window.location.href)
+    url.searchParams.set("view", nextView)
+    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`)
     setView(nextView)
     setSidebarActiveView(nextView)
   }, [sidebarActiveView, view])
@@ -1020,6 +1034,7 @@ export function AppShell() {
         {view === "attendance" && centralStorageEnabled && <AttendanceManagement key={`attendance-${viewRefreshVersions.attendance ?? 0}`} username={username ?? ""} onNavigateToPayroll={() => setView("payroll")} />}
         {view === "transfers" && <TransfersManagement key={`transfers-${viewRefreshVersions.transfers ?? 0}`} username={username ?? ""} />}
         {view === "cashbox" && <CashboxFinance key={`cashbox-${viewRefreshVersions.cashbox ?? 0}`} username={username ?? ""} />}
+        {view === "cashVouchers" && <CashVouchers key={`cashVouchers-${viewRefreshVersions.cashVouchers ?? 0}`} username={username ?? ""} />}
         {view === "salesInvoice" && <SalesInvoice key={`salesInvoice-${viewRefreshVersions.salesInvoice ?? 0}`} username={username ?? ""} />}
         {view === "visaReconciliation" && <VisaReconciliation key={`visaReconciliation-${viewRefreshVersions.visaReconciliation ?? 0}`} username={username ?? ""} onBack={() => setView("home")} />}
         {view === "productTemplate" && <ProductTemplateTool key={`productTemplate-${viewRefreshVersions.productTemplate ?? 0}`} />}

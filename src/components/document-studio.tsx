@@ -63,14 +63,136 @@ function numericValue(value: string) {
   return Number.isFinite(number) ? number : null
 }
 
+type OcrWord = { text: string; bbox: { x0: number; x1: number; y0: number; y1: number } }
+type OcrLine = { text: string; bbox: { y0: number; y1: number }; words: OcrWord[] }
+type ImageLayout = { width: number; height: number; rules: number[] }
+
+async function findHorizontalRules(source: Blob): Promise<ImageLayout> {
+  const image = await createImageBitmap(source)
+  const sourceWidth = image.width
+  const sourceHeight = image.height
+  const scale = Math.min(1, 1600 / image.width, 4000 / image.height)
+  const canvas = document.createElement("canvas")
+  canvas.width = Math.max(1, Math.round(image.width * scale))
+  canvas.height = Math.max(1, Math.round(image.height * scale))
+  const context = canvas.getContext("2d", { willReadFrequently: true })
+  if (!context) {
+    image.close()
+    throw new Error("تعذر تحليل فواصل صفوف الجدول.")
+  }
+  context.drawImage(image, 0, 0, canvas.width, canvas.height)
+  image.close()
+
+  const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data
+  const left = Math.floor(canvas.width * 0.02)
+  const right = Math.ceil(canvas.width * 0.98)
+  const minimumRun = (right - left) * 0.55
+  const candidates: number[] = []
+  for (let y = 0; y < canvas.height; y++) {
+    let run = 0
+    let longestRun = 0
+    for (let x = left; x < right; x++) {
+      const offset = (y * canvas.width + x) * 4
+      const luminance = pixels[offset] * 0.299 + pixels[offset + 1] * 0.587 + pixels[offset + 2] * 0.114
+      if (luminance < 250) {
+        run++
+        longestRun = Math.max(longestRun, run)
+      } else {
+        run = 0
+      }
+    }
+    if (longestRun >= minimumRun) candidates.push(y / scale)
+  }
+
+  const rules: number[] = []
+  let ruleGroup: number[] = []
+  for (const candidate of candidates) {
+    if (ruleGroup.length && candidate - ruleGroup[ruleGroup.length - 1] > 4 / scale) {
+      rules.push(ruleGroup.reduce((sum, y) => sum + y, 0) / ruleGroup.length)
+      ruleGroup = []
+    }
+    ruleGroup.push(candidate)
+  }
+  if (ruleGroup.length) rules.push(ruleGroup.reduce((sum, y) => sum + y, 0) / ruleGroup.length)
+  return { width: sourceWidth, height: sourceHeight, rules }
+}
+
+async function getImageSize(source: Blob) {
+  const image = await createImageBitmap(source)
+  const size = { width: image.width, height: image.height }
+  image.close()
+  return size
+}
+
+function mapLayoutToCleanedImage(layout: ImageLayout, width: number, height: number): ImageLayout {
+  const margin = 48
+  const contentHeight = height - margin * 2
+  return {
+    width,
+    height,
+    rules: layout.rules.map(y => margin + y * contentHeight / layout.height),
+  }
+}
+
+function formatTransferRows(lines: OcrLine[], layout: ImageLayout) {
+  if (layout.rules.length < 4 || !layout.width) return null
+  const rows: string[][] = []
+  const datePattern = /^\d{1,2}[/-]\d{1,2}[/-]\d{4}$/
+  const amountPattern = /^[-−+]?\d[\d,]*\.\d{2}$/
+
+  for (let ruleIndex = 0; ruleIndex < layout.rules.length - 1; ruleIndex++) {
+    const top = layout.rules[ruleIndex]
+    const bottom = layout.rules[ruleIndex + 1]
+    if (bottom - top < 12) continue
+    const rowLines = lines.filter(line => {
+      const centerY = (line.bbox.y0 + line.bbox.y1) / 2
+      return centerY > top && centerY < bottom
+    })
+    const words = rowLines.flatMap(line => line.words.filter(word => word.text.trim()))
+    const dateWord = words.find(word => {
+      const value = word.text.replace(/[٠-٩]/g, digit => String("٠١٢٣٤٥٦٧٨٩".indexOf(digit))).replace(/\s/g, "")
+      const centerX = (word.bbox.x0 + word.bbox.x1) / 2
+      return datePattern.test(value) && centerX > layout.width * 0.6
+    })
+    const amountWord = words.find(word => {
+      const value = word.text.replace(/[٠-٩]/g, digit => String("٠١٢٣٤٥٦٧٨٩".indexOf(digit))).replace(/,/g, "")
+      const centerX = (word.bbox.x0 + word.bbox.x1) / 2
+      return amountPattern.test(value) && centerX < layout.width * 0.4
+    })
+    if (!dateWord && !amountWord) continue
+
+    const descriptionLines = rowLines.map(line => {
+      const descriptionWords = line.words.filter(word => word !== dateWord && word !== amountWord && word.text.trim())
+      const rightToLeft = descriptionWords.some(word => /[\u0600-\u06ff]/.test(word.text))
+      return {
+        y: (line.bbox.y0 + line.bbox.y1) / 2,
+        text: descriptionWords
+          .sort((left, right) => rightToLeft ? right.bbox.x0 - left.bbox.x0 : left.bbox.x0 - right.bbox.x0)
+          .map(word => word.text.trim())
+          .filter(Boolean)
+          .join(" "),
+      }
+    }).filter(line => line.text)
+
+    rows.push([
+      dateWord?.text ?? "",
+      descriptionLines.sort((left, right) => left.y - right.y).map(line => line.text).join(" ").replace(/\s+/g, " ").trim(),
+      amountWord?.text ?? "",
+    ])
+  }
+
+  if (rows.length < 3) return null
+  return [["التاريخ", "تفاصيل الحوالة", "المبلغ"], ...rows].map(row => row.join("\t")).join("\n")
+}
+
 function formatOcrText(
-  lines: Array<{
-    text: string
-    bbox: { y0: number; y1: number }
-    words: Array<{ text: string; bbox: { x0: number; x1: number; y0: number; y1: number } }>
-  }>,
+  lines: OcrLine[],
   fallback: string,
+  layout?: ImageLayout,
 ) {
+  const transferRows = layout ? formatTransferRows(lines, layout) : null
+  if (transferRows) return transferRows
+
   const formatRows = (tableRows: string[][]) => {
     const columnCount = Math.max(0, ...tableRows.map(row => row.length))
     const firstRow = tableRows[0] ?? []
@@ -162,8 +284,10 @@ function formatOcrText(
   return formatRows(positionedRows)
 }
 
-function formatAllowed(format: ExportFormat, result: ExtractedDocument | null, text: string) {
-  if (format === "excel") return !!result && (result.rows.length > 0 || result.facts.length > 0 || result.contacts.length > 0)
+function formatAllowed(format: ExportFormat, result: ExtractedDocument | null, text: string, allowImageText = false) {
+  if (format === "excel") return !!result && (
+    result.rows.length > 0 || result.facts.length > 0 || result.contacts.length > 0 || (allowImageText && text.trim().length > 0)
+  )
   return text.trim().length > 0
 }
 
@@ -396,6 +520,9 @@ export function DocumentStudio() {
   const [files, setFiles] = useState<File[]>([])
   const [visionConsents, setVisionConsents] = useState<Set<number>>(() => new Set())
   const [recognizedImageTexts, setRecognizedImageTexts] = useState<string[]>([])
+  const [originalImageTexts, setOriginalImageTexts] = useState<string[]>([])
+  const [visionImageTexts, setVisionImageTexts] = useState<string[]>([])
+  const [reviewedImages, setReviewedImages] = useState<Set<number>>(() => new Set())
   const [cleanedScanUrl, setCleanedScanUrl] = useState("")
   const [documentFile, setDocumentFile] = useState<File | null>(null)
   const [documentText, setDocumentText] = useState("")
@@ -426,16 +553,17 @@ export function DocumentStudio() {
 
   const sourceText = mode === "image" ? recognizedText : mode === "document" ? documentText : text
   const currentResult = result
+  const allImagesReviewed = files.length > 0 && files.every((_, index) => reviewedImages.has(index))
   const exportText = aiOutput || (currentResult?.contacts.length
     ? contactsAsText(currentResult, keepMessageTimestamps)
     : !keepMessageTimestamps ? removeMessageTimestamps(sourceText) : sourceText)
   const compatibleFormats = useMemo(
     () => aiOutput.trim()
-      ? formatOptions.filter(option => option.id !== "excel" && formatAllowed(option.id, currentResult, aiOutput))
+      ? formatOptions.filter(option => option.id !== "excel" && formatAllowed(option.id, currentResult, aiOutput, mode === "image"))
       : currentResult
-        ? formatOptions.filter(option => formatAllowed(option.id, currentResult, sourceText))
+        ? formatOptions.filter(option => formatAllowed(option.id, currentResult, sourceText, mode === "image"))
         : [],
-    [aiOutput, currentResult, sourceText],
+    [aiOutput, currentResult, mode, sourceText],
   )
 
   useEffect(() => () => {
@@ -465,6 +593,9 @@ export function DocumentStudio() {
     setFiles(selected)
     setVisionConsents(new Set())
     setRecognizedImageTexts([])
+    setOriginalImageTexts([])
+    setVisionImageTexts([])
+    setReviewedImages(new Set())
     setRecognizedText("")
     setResult(null)
     setAiOutput("")
@@ -562,6 +693,8 @@ export function DocumentStudio() {
     setBusy(true)
     setProgress(0)
     setStatus("تهيئة قارئ الصور...")
+    setVisionImageTexts([])
+    setReviewedImages(new Set())
     let worker: Awaited<ReturnType<typeof createWorker>> | undefined
     try {
       worker = await createWorker("ara+eng", 1, {
@@ -573,6 +706,7 @@ export function DocumentStudio() {
       await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO, preserve_interword_spaces: "1" })
       const parts: string[] = []
       const imageTexts = files.map(() => "")
+      const originalTexts = files.map(() => "")
       const failedFiles: string[] = []
       const unscannedFiles: string[] = []
       const uncertainFiles: Array<{ name: string; confidence: number }> = []
@@ -580,8 +714,10 @@ export function DocumentStudio() {
         setStatus(`تحليل الصورة ${index + 1} من ${files.length}...`)
         try {
           let imageForOcr: File | Blob = files[index]
+          let usedCleanedImage = false
           try {
             imageForOcr = await cleanPageImage(files[index])
+            usedCleanedImage = true
           } catch (cause) {
             console.info(`لم تُكتشف حدود ورقة واضحة في "${files[index].name}"؛ ستتم قراءة الصورة كما هي.`, cause)
             unscannedFiles.push(files[index].name)
@@ -589,8 +725,21 @@ export function DocumentStudio() {
           const { data } = await worker.recognize(imageForOcr, {}, { blocks: true })
           if (data.confidence < 55) uncertainFiles.push({ name: files[index].name, confidence: Math.round(data.confidence) })
           if (data.text.trim()) {
+            originalTexts[index] = data.text.trim()
             const lines = data.blocks?.flatMap(block => block.paragraphs.flatMap(paragraph => paragraph.lines)) ?? []
-            imageTexts[index] = formatOcrText(lines, data.text.trim())
+            let layout: ImageLayout | undefined
+            try {
+              const sourceLayout = await findHorizontalRules(files[index])
+              if (usedCleanedImage) {
+                const size = await getImageSize(imageForOcr)
+                layout = mapLayoutToCleanedImage(sourceLayout, size.width, size.height)
+              } else {
+                layout = sourceLayout
+              }
+            } catch (cause) {
+              console.info(`تعذر تحليل فواصل الجدول في "${files[index].name}"؛ ستُستخدم طريقة ترتيب النص العامة.`, cause)
+            }
+            imageTexts[index] = formatOcrText(lines, data.text.trim(), layout)
             parts.push(imageTexts[index])
           }
         } catch (cause) {
@@ -608,6 +757,7 @@ export function DocumentStudio() {
       }
       setRecognizedText(recognized)
       setRecognizedImageTexts(imageTexts)
+      setOriginalImageTexts(originalTexts)
       setResult(extractDocument(recognized))
       if (failedFiles.length || unscannedFiles.length || uncertainFiles.length) {
         const issues = [
@@ -643,7 +793,9 @@ export function DocumentStudio() {
     setSelectedFormat(null)
     setProgress(0)
     const nextImageTexts = [...recognizedImageTexts]
+    const nextVisionTexts = [...visionImageTexts]
     while (nextImageTexts.length < files.length) nextImageTexts.push("")
+    while (nextVisionTexts.length < files.length) nextVisionTexts.push("")
     const failures: string[] = []
     const scanFallbacks: string[] = []
     let completed = 0
@@ -674,6 +826,7 @@ export function DocumentStudio() {
           if (!response.ok) throw new Error(payload.error || `تعذر قراءة الصورة (HTTP ${response.status}).`)
           if (!payload.result?.trim()) throw new Error("لم يتمكن مزود AI من استخراج نص واضح من الصورة.")
           nextImageTexts[index] = payload.result.trim()
+          nextVisionTexts[index] = payload.result.trim()
           completed++
         } catch (cause) {
           console.error(`تعذر تنفيذ OCR السحابي للصورة "${file.name}":`, cause)
@@ -684,6 +837,8 @@ export function DocumentStudio() {
       const combined = nextImageTexts.filter(Boolean).join("\n\n")
       if (completed) {
         setRecognizedImageTexts(nextImageTexts)
+        setVisionImageTexts(nextVisionTexts)
+        setReviewedImages(new Set())
         setRecognizedText(combined)
         setResult(extractDocument(combined))
         setAiOutput("")
@@ -921,6 +1076,57 @@ export function DocumentStudio() {
       styleWorksheetTable(worksheet, 0, 1, result.contacts.length, columns.map((_, index) => index))
       XLSX.utils.book_append_sheet(workbook, worksheet, CONTACT_WORKSHEET_NAME)
     }
+    if (mode === "image" && recognizedText.trim()) {
+      const sourceRows: Array<[string, number, string]> = []
+      const sourceTexts = originalImageTexts.length ? originalImageTexts : [recognizedText]
+      sourceTexts.forEach((sourceText, imageIndex) => {
+        if (!sourceText.trim()) return
+        for (const [lineIndex, line] of sourceText.split(/\r?\n/).entries()) {
+          if (!line) {
+            sourceRows.push([files[imageIndex]?.name ?? `صورة ${imageIndex + 1}`, lineIndex + 1, ""])
+            continue
+          }
+          for (let offset = 0; offset < line.length;) {
+            let end = Math.min(offset + 30000, line.length)
+            if (end < line.length && /[\uD800-\uDBFF]/.test(line[end - 1]) && /[\uDC00-\uDFFF]/.test(line[end])) end--
+            sourceRows.push([
+              files[imageIndex]?.name ?? `صورة ${imageIndex + 1}`,
+              lineIndex + 1,
+              line.slice(offset, end),
+            ])
+            offset = end
+          }
+        }
+      })
+      const worksheet = XLSX.utils.aoa_to_sheet([["الصورة", "السطر", "النص الأولي كما قرأه OCR"], ...sourceRows])
+      worksheet["!cols"] = [{ wch: 32 }, { wch: 10 }, { wch: 80 }]
+      XLSX.utils.book_append_sheet(workbook, worksheet, "النص المقروء")
+    }
+    if (mode === "image" && visionImageTexts.some(value => value.trim())) {
+      const visionRows: Array<[string, number, string]> = []
+      visionImageTexts.forEach((visionText, imageIndex) => {
+        if (!visionText.trim()) return
+        for (const [lineIndex, line] of visionText.split(/\r?\n/).entries()) {
+          if (!line) {
+            visionRows.push([files[imageIndex]?.name ?? `صورة ${imageIndex + 1}`, lineIndex + 1, ""])
+            continue
+          }
+          for (let offset = 0; offset < line.length;) {
+            let end = Math.min(offset + 30000, line.length)
+            if (end < line.length && /[\uD800-\uDBFF]/.test(line[end - 1]) && /[\uDC00-\uDFFF]/.test(line[end])) end--
+            visionRows.push([
+              files[imageIndex]?.name ?? `صورة ${imageIndex + 1}`,
+              lineIndex + 1,
+              line.slice(offset, end),
+            ])
+            offset = end
+          }
+        }
+      })
+      const worksheet = XLSX.utils.aoa_to_sheet([["الصورة", "السطر", "النص الأولي من OCR البصري"], ...visionRows])
+      worksheet["!cols"] = [{ wch: 32 }, { wch: 10 }, { wch: 80 }]
+      XLSX.utils.book_append_sheet(workbook, worksheet, "قراءة AI الثانية")
+    }
     return workbook
   }
 
@@ -1113,7 +1319,11 @@ export function DocumentStudio() {
 
   const exportSelected = async () => {
     if (!selectedFormat || (!result && !aiOutput.trim()) ||
-      (aiOutput.trim() ? selectedFormat === "excel" : !formatAllowed(selectedFormat, result, sourceText))) return
+      (aiOutput.trim() ? selectedFormat === "excel" : !formatAllowed(selectedFormat, result, sourceText, mode === "image"))) return
+    if (mode === "image" && !allImagesReviewed) {
+      setError("لا يمكن التنزيل قبل مراجعة النص مقابل كل صورة وتعليم مربعات المراجعة.")
+      return
+    }
     setError("")
     setNotice("")
     const name = safeFileName(exportText.split("\n")[0] || "مستند-مستخرج")
@@ -1122,10 +1332,31 @@ export function DocumentStudio() {
         if (!result) throw new Error("لا توجد بيانات مستخرجة لإنشاء ملف Excel.")
         if (templateFile) {
           const workbook = XLSX.read(await templateFile.arrayBuffer(), { type: "array", cellStyles: true })
-          const appended = appendExtractedDataToWorkbook(workbook, templateSheetName, result, keepMessageTimestamps)
+          const hasStructuredData = result.rows.length > 0 || result.facts.length > 0 || result.contacts.length > 0
+          const appended = hasStructuredData
+            ? appendExtractedDataToWorkbook(workbook, templateSheetName, result, keepMessageTimestamps)
+            : { rowCount: 0, sheetName: "" }
+          const transcriptSheetNames: string[] = []
+          if (mode === "image" && recognizedText.trim()) {
+            const ocrWorkbook = makeWorkbook()
+            for (const sourceSheetName of ["النص المقروء", "قراءة AI الثانية"]) {
+              const transcriptSheet = ocrWorkbook.Sheets[sourceSheetName]
+              if (!transcriptSheet) continue
+              let transcriptSheetName = sourceSheetName
+              let suffix = 2
+              while (workbook.SheetNames.includes(transcriptSheetName)) transcriptSheetName = `${sourceSheetName} ${suffix++}`
+              XLSX.utils.book_append_sheet(workbook, transcriptSheet, transcriptSheetName)
+              transcriptSheetNames.push(transcriptSheetName)
+            }
+          }
+          if (!appended.rowCount && !transcriptSheetNames.length) throw new Error("لم يتم استخراج بيانات مناسبة للإضافة إلى ملف Excel.")
           const fileName = safeFileName(templateFile.name.replace(/\.[^.]+$/, ""))
           XLSX.writeFile(workbook, `${fileName}-محدّث.xlsx`)
-          setNotice(`تمت إضافة ${appended.rowCount} صف إلى ورقة «${appended.sheetName}» دون حذف البيانات السابقة. تم تنزيل نسخة محدّثة وترك الملف الأصلي كما هو.`)
+          setNotice([
+            appended.rowCount ? `تمت إضافة ${appended.rowCount} صف إلى ورقة «${appended.sheetName}» دون حذف البيانات السابقة.` : "",
+            transcriptSheetNames.length ? `أُضيفت قراءات OCR في أوراق «${transcriptSheetNames.join("»، «")}» للمراجعة.` : "",
+            "تم تنزيل نسخة محدّثة وترك الملف الأصلي كما هو.",
+          ].filter(Boolean).join(" "))
         } else {
           XLSX.writeFile(makeWorkbook(), `${name}.xlsx`)
         }
@@ -1139,6 +1370,7 @@ export function DocumentStudio() {
   }
 
   const updateRowCell = (rowIndex: number, columnIndex: number, value: string) => {
+    if (mode === "image") setReviewedImages(new Set())
     setResult(previous => previous ? {
       ...previous,
       rows: previous.rows.map((row, currentRow) =>
@@ -1148,6 +1380,7 @@ export function DocumentStudio() {
   }
 
   const updateFact = (factIndex: number, value: string) => {
+    if (mode === "image") setReviewedImages(new Set())
     setResult(previous => previous ? {
       ...previous,
       facts: previous.facts.map((fact, index) => index === factIndex ? { ...fact, value } : fact),
@@ -1158,6 +1391,7 @@ export function DocumentStudio() {
     const keys = ["name", "email", "phone", "sender", "date", "time"] as const
     const key = keys[columnIndex]
     if (!key) return
+    if (mode === "image") setReviewedImages(new Set())
     setResult(previous => previous ? {
       ...previous,
       contacts: previous.contacts.map((contact, index) => index === rowIndex ? { ...contact, [key]: value } : contact),
@@ -1240,7 +1474,10 @@ export function DocumentStudio() {
                           setImageUrls(previous => previous.filter((_, fileIndex) => fileIndex !== index))
                           setVisionConsents(previous => new Set([...previous].filter(consentedIndex => consentedIndex !== index).map(consentedIndex => consentedIndex > index ? consentedIndex - 1 : consentedIndex)))
                           setAllowExternalTranslation(false)
-                          setRecognizedImageTexts(previous => previous.filter((_, fileIndex) => fileIndex !== index))
+                            setRecognizedImageTexts(previous => previous.filter((_, fileIndex) => fileIndex !== index))
+                            setOriginalImageTexts(previous => previous.filter((_, fileIndex) => fileIndex !== index))
+                            setVisionImageTexts(previous => previous.filter((_, fileIndex) => fileIndex !== index))
+                            setReviewedImages(new Set())
                           setResult(null)
                           setAiOutput("")
                           setSelectedFormat(null)
@@ -1360,8 +1597,8 @@ export function DocumentStudio() {
               {formatOptions.map(option => {
                 const Icon = option.icon
                 const allowed = aiOutput.trim()
-                  ? option.id !== "excel" && formatAllowed(option.id, currentResult, aiOutput)
-                  : formatAllowed(option.id, currentResult, sourceText)
+                  ? option.id !== "excel" && formatAllowed(option.id, currentResult, aiOutput, mode === "image")
+                  : formatAllowed(option.id, currentResult, sourceText, mode === "image")
                 const selected = selectedFormat === option.id
                 return (
                   <button key={option.id} type="button" disabled={!allowed} onClick={() => setSelectedFormat(option.id)} className={`flex w-full items-center gap-3 rounded-xl border p-3 text-right transition ${selected ? "border-primary bg-primary/5 ring-1 ring-primary/20" : allowed ? "border-border hover:border-primary/40 hover:bg-muted/50" : "cursor-not-allowed border-border/70 opacity-50"}`}>
@@ -1379,9 +1616,10 @@ export function DocumentStudio() {
                   : "تعذر تجهيز Excel: لم أجد جدولاً أو أرقاماً مالية واضحة لاستخراجها. يمكنك تنزيل النص كتقرير Word أو PDF أو PowerPoint."}
               </div>
             )}
-            <button type="button" disabled={!selectedFormat || (!currentResult && !aiOutput.trim())} onClick={() => void exportSelected()} className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-foreground px-4 py-3 text-sm font-semibold text-background transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40">
+            <button type="button" disabled={!selectedFormat || (!currentResult && !aiOutput.trim()) || (mode === "image" && !allImagesReviewed)} onClick={() => void exportSelected()} className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-foreground px-4 py-3 text-sm font-semibold text-background transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40">
               <Download className="h-4 w-4" /> تنزيل الملف
             </button>
+            {mode === "image" && selectedFormat && !allImagesReviewed && <p className="mt-2 text-center text-xs text-amber-800 dark:text-amber-200">التنزيل متوقف حتى تراجع كل صورة والنص المقروء منها.</p>}
             {notice && <p role="status" className="mt-3 rounded-lg border border-emerald-500/25 bg-emerald-500/10 p-3 text-xs leading-5 text-emerald-800 dark:text-emerald-200">{notice}</p>}
             {selectedFormat === "pdf" && <p className="mt-2 text-center text-[11px] text-muted-foreground">سيُفتح مربع الطباعة؛ اختر «حفظ بتنسيق PDF».</p>}
           </div>
@@ -1472,7 +1710,7 @@ export function DocumentStudio() {
               </div>
               <span className="rounded-full bg-muted px-3 py-1 text-xs text-muted-foreground">{currentResult.rows.length ? `${currentResult.rows.length} صف` : currentResult.contacts.length ? `${currentResult.contacts.length} جهة اتصال` : `${currentResult.facts.length} قيمة مالية`}</span>
             </div>
-            {mode === "image" && <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-900 dark:text-amber-200">قد يخطئ OCR في قراءة الأرقام أو النصوص. اضغط على أي خلية لتصحيحها قبل تنزيل الملف.</div>}
+            {mode === "image" && <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-900 dark:text-amber-200">لا يمكن ضمان دقة OCR بنسبة 100%؛ راجع الصورة وصحّح أي خطأ قبل التنزيل. يتضمن Excel أيضاً ورقة بالنص الأولي الذي قرأه المحرك للمقارنة.</div>}
             {currentResult.contacts.length > 0 && (
               <>
                 <label className="flex w-fit cursor-pointer items-center gap-2 rounded-lg border border-border bg-background px-3 py-2 text-xs text-foreground">
@@ -1508,12 +1746,13 @@ export function DocumentStudio() {
             )}
             {!currentResult.rows.length && !currentResult.facts.length && !currentResult.contacts.length && <div className="rounded-xl border border-dashed border-border p-4 text-sm text-muted-foreground">تم حفظ النص كما هو للتصدير، لكن لم أتمكن من التعرف على جدول أو مبالغ أو جهات اتصال واضحة.</div>}
             {mode === "image" && recognizedText && (
-              <details className="rounded-xl border border-border bg-background p-4">
+              <details open className="rounded-xl border border-border bg-background p-4">
                 <summary className="cursor-pointer text-sm font-semibold text-foreground">النص الذي قرأته من الصورة</summary>
                 <label className="mt-3 block">
                   <span className="mb-1 block text-xs text-muted-foreground">صحّح النص هنا؛ ستُحدَّث البيانات المستخرجة والملفات بناءً على تعديلاتك.</span>
                   <textarea value={recognizedText} onChange={event => {
                     const value = event.target.value
+                    setReviewedImages(new Set())
                     setRecognizedText(value)
                     setAllowExternalTranslation(false)
                     setResult(extractDocument(value))
@@ -1522,6 +1761,56 @@ export function DocumentStudio() {
                   }} className="min-h-40 w-full resize-y rounded-lg border border-border bg-background p-3 text-xs leading-6 text-foreground" dir="auto" aria-label="النص المستخرج من الصورة" />
                 </label>
               </details>
+            )}
+            {mode === "image" && files.length > 0 && (
+              <div className="space-y-3 rounded-xl border border-primary/20 bg-primary/[0.025] p-4">
+                <div>
+                  <h3 className="text-sm font-semibold text-foreground">مراجعة إلزامية لكل صورة</h3>
+                  <p className="mt-1 text-xs leading-5 text-muted-foreground">قارن النص بالصورة الأصلية وصحّح النص أعلاه. إذا شغّلت OCR البصري، قارن القراءتين أيضاً. لن يُتاح التنزيل حتى تؤكد مراجعة كل صورة.</p>
+                </div>
+                <div className="space-y-3">
+                  {files.map((file, index) => {
+                    const hasReading = !!originalImageTexts[index]?.trim() || !!visionImageTexts[index]?.trim()
+                    return (
+                      <article key={`${file.name}-${file.lastModified}-review`} className="grid gap-3 rounded-lg border border-border bg-background p-3 md:grid-cols-[minmax(180px,.7fr)_minmax(0,1.3fr)]">
+                        <div>
+                          <img src={imageUrls[index]} alt={`الصورة الأصلية للمراجعة: ${file.name}`} className="max-h-72 w-full rounded-md border border-border bg-muted object-contain" />
+                          <p className="mt-2 truncate text-xs font-medium text-foreground" title={file.name}>{file.name}</p>
+                        </div>
+                        <div className="space-y-2">
+                          <details className="rounded-md border border-border p-2">
+                            <summary className="cursor-pointer text-xs font-semibold text-foreground">القراءة المحلية (Tesseract)</summary>
+                            <textarea readOnly value={originalImageTexts[index] ?? ""} placeholder="لم ينتج OCR المحلي نصاً لهذه الصورة." className="mt-2 max-h-40 min-h-20 w-full resize-y rounded border border-border bg-muted/30 p-2 text-xs leading-5 text-foreground" dir="auto" />
+                          </details>
+                          <details className="rounded-md border border-border p-2">
+                            <summary className="cursor-pointer text-xs font-semibold text-foreground">القراءة الثانية عبر OCR بصري بموافقتك</summary>
+                            <textarea readOnly value={visionImageTexts[index] ?? ""} placeholder="اختيارية؛ شغّل «تحسين النص بالصورة عبر AI» بعد الموافقة إذا أردت مقارنة ثانية." className="mt-2 max-h-40 min-h-20 w-full resize-y rounded border border-border bg-muted/30 p-2 text-xs leading-5 text-foreground" dir="auto" />
+                          </details>
+                          <label className={`flex items-start gap-2 rounded-md border border-border p-2 text-xs leading-5 ${hasReading ? "cursor-pointer text-foreground" : "cursor-not-allowed text-muted-foreground"}`}>
+                            <input
+                              type="checkbox"
+                              checked={reviewedImages.has(index)}
+                              disabled={!hasReading}
+                              onChange={event => setReviewedImages(previous => {
+                                const next = new Set(previous)
+                                if (event.target.checked) next.add(index)
+                                else next.delete(index)
+                                return next
+                              })}
+                              className="mt-0.5 h-4 w-4 shrink-0 accent-primary"
+                            />
+                            <span>قارنت هذه الصورة بالنص المصحح وبالقراءة الثانية إن وُجدت.</span>
+                          </label>
+                        </div>
+                      </article>
+                    )
+                  })}
+                </div>
+                <p role="status" className="text-xs font-medium text-muted-foreground">
+                  تمت مراجعة {reviewedImages.size} من {files.length} صورة.
+                  {allImagesReviewed ? " أصبح التنزيل متاحاً." : " صحّح الأخطاء ثم أكّد مراجعة كل صورة."}
+                </p>
+              </div>
             )}
           </section>
         )}

@@ -6,6 +6,7 @@ import type { StageAResult, StageASummary, StageDBankInput } from "./Reconciliat
 import { BatchCutoffTool, ClearingTool, SplitTool, bankSplitSourceRefs, syntheticTransactionId, transactionKey, type BankSplit, type ClearingGroup, type CutoffBatch, type CutoffRowRef, type SplitAllocation, type ToolBankRow, type ToolCashierRow } from "./reconciliation-tools";
 import { Upload, FileSpreadsheet, Download, ChevronDown, X, Trash2, TriangleAlert as AlertTriangle, Check, Search, Link2, Link2Off, ChevronLeft, ChevronRight, CreditCard, Sparkles, Info, Save, Shield, FolderOpen, FolderPlus, RotateCcw, FolderMinus, GripVertical, Landmark, Users, BarChart3, ArrowUpRight, Plus, Star, MessageSquare } from "lucide-react";
 import { cleanStatementText, removeStatementBalances, type StatementCell } from "../lib/account-statement-processor";
+import { appendUniqueRows } from "../lib/append-unique-rows";
 import { centralStorageDelete, centralStorageEnabled, centralStorageGet, centralStorageSet, isCentralAdmin, uploadStoredFile } from "../lib/central-storage";
 import { clearStageASourceFiles, getStageASourceFiles } from "../lib/stage-a-source-files";
 import { TASWIYAH_LOGO_PATH } from "../lib/report-branding";
@@ -49,6 +50,10 @@ function cleanStatementBalanceData(headers: string[], rows: Record<string, unkno
 }
 function normalizeColumnName(value: string): string {
   return value.toLowerCase().normalize("NFKC").replace(/[\u064b-\u065f\u0670]/g, "").replace(/[_-]+/g, " ").replace(/[^\p{L}\p{N}]+/gu, " ").replace(/\s+/g, " ").trim();
+}
+function findJawwalHeader(headers: string[], candidates: string[]): string {
+  const normalizedCandidates = new Set(candidates.map(normalizeColumnName));
+  return headers.find(header => normalizedCandidates.has(normalizeColumnName(header))) ?? "";
 }
 function cleanJawwalPayLedger(headers: string[], rows: Record<string, unknown>[]) {
   const entryHeader = headers.find(header => /رقم\s*القيد/.test(normalizeColumnName(header)));
@@ -480,7 +485,7 @@ function DefaultReferenceButton({ row, onOpen }: {
     <button
       type="button"
       onClick={event => { event.stopPropagation(); onOpen(row); }}
-      title="اعرض أماكن وجود هذه الحركة"
+      title="اعرض تفاصيل الحركة وأماكن وجودها"
       className="inline-flex items-center rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100"
     >
       {reference}
@@ -494,6 +499,9 @@ function ReferenceDetailCard({ row, heading }: { row: BankRow | CashierRow; head
   const amount = isBank ? row.rawAmount : row.matchAmount;
   const accountType = row.accountType || (!isBank ? row.category : "") || "—";
   const amountColor = row.type === "مدفوع" ? "text-red-700" : "text-green-700";
+  const jawwalDetails = isBank && (accountChannelKey(row.accountType) === "jawwal-pay" || row.movementType !== undefined)
+    ? Object.entries(row.orig).filter(([, value]) => value != null && String(value).trim() !== "")
+    : [];
   return (
     <article className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 shadow-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -529,6 +537,15 @@ function ReferenceDetailCard({ row, heading }: { row: BankRow | CashierRow; head
           </div>
         )}
       </dl>
+      {!!jawwalDetails.length && <details className="mt-3 rounded-lg border border-blue-100 bg-blue-50/50 p-3">
+        <summary className="cursor-pointer text-xs font-semibold text-blue-900">كل تفاصيل حركة جوال بي</summary>
+        <dl className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          {jawwalDetails.map(([label, value]) => <div key={label} className="min-w-0 rounded-lg bg-white px-2.5 py-2">
+            <dt className="text-[10px] text-muted-foreground">{label}</dt>
+            <dd className="mt-1 break-words text-xs font-medium text-slate-900">{String(value)}</dd>
+          </div>)}
+        </dl>
+      </details>}
     </article>
   );
 }
@@ -933,20 +950,25 @@ function getNonReconciliationBankReason(row: BankRow): string | null {
     .replace(/[\u064B-\u065F\u0670\u0640]/g, "")
     .replace(/[أإآ]/g, "ا")
     .toLowerCase();
-  if (/تحويل\s+الى\s+حساب\s+(?:ال)?شيكل/.test(description) ||
-      /transfer\s+to\s+account\b.*\b(?:shiekel|shekel|sheqel|nis|ils)\b/i.test(description)) {
-    return "تحويل إلى حساب الشيكل";
-  }
-  if (/عمولة\s+(?:ادارة|اداره)\s+حساب/.test(description) ||
-      /\baccount\s+management\s+fee\b|\baccount\s+fee\b/i.test(description)) {
-    return "عمولة إدارة الحساب";
-  }
   if (/نقاط\s*بيع/.test(description) && /عمول|صرف/.test(description)) {
     return "عمليات نقاط البيع والعمولات";
   }
   if ((/مشتريات/.test(description) && /عمول/.test(description) && /تجار|بطاق/.test(description)) ||
       /merchant.*(?:purchase|commission)|(?:purchase|commission).*merchant/.test(description)) {
     return "عمولات المشتريات والتجار";
+  }
+  const isShekelAccountTransfer = /تحويل\s+الى\s+حساب\s+(?:ال)?شيكل/.test(description) ||
+    /transfer\s+to\s+account\b.*\b(?:shiekel|shekel|sheqel|nis|ils)\b/i.test(description);
+  if (/عمولة\s+(?:ادارة|اداره)\s+حساب/.test(description) ||
+      /\baccount\s+management\s+fee\b|\baccount\s+fee\b/i.test(description)) {
+    return "عمولة إدارة الحساب";
+  }
+  if (accountChannelKey(row.accountType) === "palpay" &&
+      (/عمول/.test(description) || isShekelAccountTransfer)) {
+    return "عمولات بال بي";
+  }
+  if (isShekelAccountTransfer) {
+    return "تحويل إلى حساب الشيكل";
   }
   if (/تحويل\s*(الكتروني|إلكتروني)?\s*موبايل/.test(description)) {
     const parties = description.match(/من\s+(.+?)\s+الى\s+(.+?)(?:[,/؛]|$)/);
@@ -1579,13 +1601,38 @@ function reconcile(
 // ─── MatchResult type ────────────────────────────────────────────────────────
 type MatchResult =
   | { type:"saved"; bank:BankRow; cashier:CashierRow; savedMatch:SavedMatch }
-  | { type:"pending"; bank:BankRow; cashier:CashierRow; isApprox:boolean; isBundled?:boolean; isExactAmount:boolean; matchType?:string; amountDiff?:number; accountTypeDiff?:boolean; movementTypeDiff?:boolean; matchScore?:number; matchReason?:string }
+  | { type:"pending"; bank:BankRow; cashier:CashierRow; isApprox:boolean; isBundled?:boolean; isExactAmount:boolean; matchType?:string; amountDiff?:number; accountTypeDiff?:boolean; movementTypeDiff?:boolean; matchScore?:number; matchReason?:string; aiSuggested?:boolean }
   | { type:"manualGroup"; group:ManualMatchGroup }
   | { type:"visa"; cashier:CashierRow }
   | { type:"jawwalPay"; cashier:CashierRow }
   | { type:"mahmoudWallet"; cashier:CashierRow }
   | { type:"unmatchedCashier"; cashier:CashierRow; reason:"اختلاف في الاسم"|"غير موجودة في البنك"|"الطرف المقابل خارج الفترة المحددة" }
   | { type:"unmatchedBank"; bank:BankRow; reason:"اختلاف في الاسم"|"الحوالة غير موجودة في الكاشير"|"الطرف المقابل خارج الفترة المحددة" };
+
+interface StatementUpdatePreview {
+  id: string;
+  sourceName: string;
+  kind: "invoice" | "transfer";
+  headers: string[];
+  oldRows: Record<string, unknown>[];
+  newRows: Record<string, unknown>[];
+  matchResults: MatchResult[] | null;
+}
+
+interface AiMatchCandidatePair {
+  cashierKey: string;
+  bankKey: string;
+  cashier: { description: string; amount: number; type: CashierRow["type"]; date: string; accountType: string };
+  bank: { description: string; amount: number; type: BankRow["type"]; date: string; accountType: string };
+  amountDifference: number;
+}
+
+interface AiMatchSuggestion {
+  cashierKey: string;
+  bankKey: string;
+  confidence: number;
+  reason: string;
+}
 
 type TabId = "saved"|"accountTypeDiff"|"pending"|"manual"|"visa"|"jawwalPay"|"mahmoudWallet"|"held"|"review"|"nonReconciliationBank"|"uCashier"|"uBank";
 type PageId = "upload" | "stageBChoice" | "main" | "manual" | "assist" | "report" | "recon2" | "recon2StageA" | "recon2Visa" | "splitTool" | "batchCutoff" | "clearing";
@@ -2344,11 +2391,14 @@ function autoDetectBankDate(headers: string[]): string {
   const actualDate = headers.find(header => /^(?:actual date|التاريخ الفعلي|تاريخ فعلي|التاريخ الحقيقي|تاريخ حقيقي)$/.test(normalizeColumnName(header)));
   return actualDate ?? autoDetect(headers, HINTS.date);
 }
+function autoDetectJawwalBankDate(headers: string[]): string {
+  const movementDate = headers.find(header => /^(?:تاريخ الحركة|movement date|transaction date)$/.test(normalizeColumnName(header)));
+  return movementDate ?? autoDetectBankDate(headers);
+}
 function autoDetectJawwalSender(headers: string[]): string {
-  const normalized = (header: string) => normalizeColumnName(header);
-  const senderData = headers.find(header => /^(?:بيانات المرسل|sender data|sender phone|sender number)$/.test(normalized(header)))
-    ?? headers.find(header => /^(?:تفاصيل المرسل|sender details)$/.test(normalized(header)));
-  return senderData ?? autoDetect(headers, ["بيان القيد", ...HINTS.desc]);
+  return findJawwalHeader(headers, ["تفاصيل المرسل", "sender details"]) ||
+    findJawwalHeader(headers, ["بيانات المرسل", "sender data", "sender phone", "sender number"]) ||
+    autoDetect(headers, ["بيان القيد", ...HINTS.desc]);
 }
 function detectVisaNumberHeader(headers: string[]): string {
   return headers.find(header => /^(?:رقم الفيزا|رقم الفيزاء|visa number|visa no)$/.test(normalizeColumnName(header))) ?? "";
@@ -2398,6 +2448,10 @@ const HINTS={
 
 type MergeRole = "bank" | "cash" | "jawwalBank";
 
+function keepExistingColumn(append: boolean, existing: string, headers: string[], detected: string): string {
+  return append && headers.includes(existing) ? existing : detected;
+}
+
 async function parseAndMergeFiles(files: File[], role: MergeRole, signal: AbortSignal, previous?: { fileName: string; headers: string[]; rows: Record<string, unknown>[] }) {
   if (!files.length) throw new Error("اختر ملفاً واحداً على الأقل.");
   const buffers = await Promise.all(files.map(file => readFileBuf(file, signal)));
@@ -2428,10 +2482,15 @@ async function parseAndMergeFiles(files: File[], role: MergeRole, signal: AbortS
         files: files.map((file, index) => ({ fileName: file.name, buffer: buffers[index] })),
       }, buffers);
     });
+    const additions = previous
+      ? appendUniqueRows(previous.headers, previous.rows, parsed.rows)
+      : { rows: parsed.rows, addedCount: parsed.rows.length };
     return {
       ...parsed,
-      rows: previous ? previous.rows.concat(parsed.rows) : parsed.rows,
+      rows: previous ? previous.rows.concat(additions.rows) : additions.rows,
       fileName: previous ? `${previous.fileName} + ${parsed.fileName}` : parsed.fileName,
+      addedRowCount: additions.addedCount,
+      skippedRowCount: previous ? parsed.rows.length - additions.addedCount : 0,
     };
   } finally {
     if (onAbort) signal.removeEventListener("abort", onAbort);
@@ -2449,7 +2508,7 @@ function DropZone({ file, fileCount = 1, onFiles, onClear, headers = [], rows = 
         <div><div className="text-sm font-medium">{fileCount > 1 ? `${fileCount} ملفات مدمجة` : file.name}</div><div className="text-xs text-muted-foreground">{rows.length.toLocaleString("ar")} صفاً إجمالياً · ${(file.size/1024).toFixed(1)} KB</div></div>
       </div>
       {headers.length > 0 && rows.length > 0 && <button onClick={() => downloadCleanedSheet(file.name, headers, rows)} className="flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100"><Download className="h-3.5 w-3.5"/>تنزيل Excel</button>}
-      <label className="cursor-pointer rounded-md border px-2 py-1.5 text-xs hover:bg-muted">إضافة ملفات للدمج
+      <label className="cursor-pointer rounded-md border px-2 py-1.5 text-xs hover:bg-muted">تحديث الكشف (إضافة الحركات الجديدة فقط)
         <input type="file" multiple accept=".xlsx,.xls,.csv" className="hidden" onChange={event=>{const files=Array.from(event.target.files ?? []);if(files.length)onFiles(files,true);event.currentTarget.value="";}}/>
       </label>
       <button onClick={onClear} aria-label="حذف الملف" title="حذف الملف" className="p-1 hover:bg-muted rounded transition-colors text-muted-foreground"><X className="w-4 h-4"/></button>
@@ -3007,7 +3066,9 @@ function ManualWorkbench({
 
 // ─── مساعد المطابقة ────────────────────────────────────────────────────────
 function MatchAssistant({
-  cashierRows, bankRows, rejectedPairs, onMatch, onHold, onHoldBank, onReject, onBack, onOpenReference, assistantSkipRef
+  cashierRows, bankRows, rejectedPairs, onMatch, onHold, onHoldBank, onReject, onBack, onOpenReference, assistantSkipRef,
+  aiMatchEnabled, aiMatchLoading, aiMatchError, aiMatchNotice, aiMatchSuggestions, aiMatchCandidateCount,
+  onToggleAiMatch, onRequestAiMatch, onAcceptAiMatch, onRejectAiMatch,
 }: {
   cashierRows: CashierRow[];
   bankRows: BankRow[];
@@ -3019,6 +3080,16 @@ function MatchAssistant({
   onBack: () => void;
   onOpenReference: (row: BankRow | CashierRow) => void;
   assistantSkipRef: React.MutableRefObject<((row: CashierRow) => boolean) | null>;
+  aiMatchEnabled: boolean;
+  aiMatchLoading: boolean;
+  aiMatchError: string;
+  aiMatchNotice: string;
+  aiMatchSuggestions: AiMatchSuggestion[];
+  aiMatchCandidateCount: number;
+  onToggleAiMatch: () => void;
+  onRequestAiMatch: () => void;
+  onAcceptAiMatch: (cashier: CashierRow, bank: BankRow, suggestion: AiMatchSuggestion) => void;
+  onRejectAiMatch: (cashier: CashierRow, bank: BankRow) => void;
 }) {
   const [skipped, setSkipped] = useState<Set<string>>(new Set());
   const [search, setSearch] = useState("");
@@ -3078,6 +3149,59 @@ function MatchAssistant({
       </div>
 
       <div className="max-w-4xl mx-auto px-6 py-6 space-y-5">
+        <section className="space-y-3 rounded-xl border border-violet-200 bg-violet-50/60 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <h2 className="flex items-center gap-2 text-sm font-bold text-violet-950">
+                <Sparkles className="h-4 w-4" /> اقتراحات AI للمطابقة
+              </h2>
+              <p className="mt-1 text-xs leading-5 text-violet-900/80">
+                لا يُقبل اقتراح اعتماداً على المبلغ والتاريخ فقط؛ يجب أن يجتاز فحصاً محلياً للاسم أو الهاتف أو المرجع. الدرجة تقديرية وليست نسبة دقة، ولن تُحفظ المطابقة إلا بعد قبولك.
+              </p>
+            </div>
+            <button type="button" aria-pressed={aiMatchEnabled} onClick={onToggleAiMatch}
+              className={`shrink-0 rounded-lg border px-3 py-2 text-xs font-bold transition-colors ${aiMatchEnabled ? "border-red-300 bg-white text-red-700 hover:bg-red-50" : "border-violet-300 bg-violet-700 text-white hover:bg-violet-800"}`}>
+              {aiMatchEnabled ? "إيقاف AI" : "تفعيل AI"}
+            </button>
+          </div>
+          {aiMatchEnabled ? (
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="button" disabled={aiMatchLoading || !aiMatchCandidateCount} onClick={onRequestAiMatch}
+                  className="inline-flex items-center gap-2 rounded-lg bg-violet-700 px-3 py-2 text-xs font-semibold text-white hover:bg-violet-800 disabled:cursor-not-allowed disabled:opacity-50">
+                  <Sparkles className={`h-3.5 w-3.5 ${aiMatchLoading ? "animate-pulse" : ""}`} />
+                  {aiMatchLoading ? "جاري اقتراح المطابقات..." : "اقترح مطابقات"}
+                </button>
+                <span className="text-[11px] text-violet-900/70">مرشحون مؤهلون محلياً: {aiMatchCandidateCount}</span>
+              </div>
+              {aiMatchError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs text-red-800">{aiMatchError}</p>}
+              {aiMatchNotice && <p role="status" className="rounded-lg border border-violet-200 bg-white/80 p-2.5 text-xs text-violet-900">{aiMatchNotice}</p>}
+              {aiMatchSuggestions.map(suggestion => {
+                const cashier = cashierRows.find(row => transactionKey(row) === suggestion.cashierKey);
+                const bank = bankRows.find(row => transactionKey(row) === suggestion.bankKey);
+                if (!cashier || !bank) return null;
+                return (
+                  <article key={`${suggestion.cashierKey}:${suggestion.bankKey}`} className="flex flex-wrap items-center gap-3 rounded-lg border border-violet-200 bg-white p-3">
+                    <div className="min-w-0 flex-1 text-xs">
+                      <div className="font-semibold text-slate-900">{cashier.name || cashier.rawName} ↔ {bank.description}</div>
+                      <div className="mt-1 text-slate-600">{fmtNum(cashier.matchAmount)} ₪ · {cashier.date || "بلا تاريخ"} ↔ {fmtNum(bank.rawAmount)} ₪ · {bank.date || "بلا تاريخ"}</div>
+                      <div className="mt-1 text-violet-800">درجة تقديرية: {suggestion.confidence}% · {suggestion.reason}</div>
+                    </div>
+                    <button type="button" onClick={() => onAcceptAiMatch(cashier, bank, suggestion)}
+                      className="rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800">
+                      <Check className="ml-1 inline h-3.5 w-3.5" /> قبول المطابقة
+                    </button>
+                    <button type="button" onClick={() => onRejectAiMatch(cashier, bank)}
+                      className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-100">
+                      رفض الاقتراح
+                    </button>
+                  </article>
+                );
+              })}
+            </>
+          ) : <p className="text-[11px] text-violet-900/70">المساعد متوقف حالياً، ولا تُرسل بيانات المطابقة إلى AI.</p>}
+        </section>
+
         {!current ? (
           <div className="text-center py-20 text-muted-foreground">
             <Check className="w-12 h-12 mx-auto mb-3 text-green-500"/>
@@ -3749,6 +3873,7 @@ function ReportPage({
   onToggleCrossChannelTransfer,
   stageAInvoices = [],
   stageADatabaseSummary = { databaseInvoiceCount: 0, databaseInvoiceTotal: 0, databaseCashTotal: 0, databaseDebtTotal: 0, databaseCardTotal: 0 },
+  onCancelStageAInvoices,
   bankSplits,
   cutoffBatches,
   clearingGroups,
@@ -3765,6 +3890,7 @@ function ReportPage({
   onToggleCrossChannelTransfer?: (cashier: CashierRow, bank: BankRow) => void | Promise<void>;
   stageAInvoices?: StageAResult[];
   stageADatabaseSummary?: StageASummary;
+  onCancelStageAInvoices?: (invoices: StageAResult[]) => void;
   bankSplits: BankSplit[];
   cutoffBatches: CutoffBatch[];
   clearingGroups: ClearingGroup[];
@@ -3776,6 +3902,7 @@ function ReportPage({
   const [matchedPageSize, setMatchedPageSize] = useState(10);
   const [stageAInvoicePage, setStageAInvoicePage] = useState(1);
   const [stageAInvoicePageSize, setStageAInvoicePageSize] = useState(10);
+  const [selectedStageAInvoiceKeys, setSelectedStageAInvoiceKeys] = useState<Set<string>>(new Set());
   const [reportDateFrom, setReportDateFrom] = useState("");
   const [reportDateTo, setReportDateTo] = useState("");
   const [reportDetailTab, setReportDetailTab] = useState<"missingTransfers" | "extraTransfers" | "crossChannel" | "debit" | "credit" | "comparison" | "alerts" | "visa" | "mahmoudWallet" | "excluded">("missingTransfers");
@@ -5858,21 +5985,49 @@ function ReportPage({
               {!!stageAInvoices.length && <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="text-muted-foreground">عرض فواتير قاعدة البيانات كسجلات واضحة، {stageAInvoices.length} فاتورة إجمالاً.</span>
-                  <label className="flex items-center gap-2 text-muted-foreground">عدد السطور
-                    <select value={stageAInvoicePageSize} onChange={event => { setStageAInvoicePageSize(Number(event.target.value)); setStageAInvoicePage(1); }} className="rounded-lg border bg-white px-2 py-1.5 text-foreground">
-                      <option value={10}>10</option><option value={25}>25</option><option value={50}>50</option>
-                    </select>
-                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {Array.from(new Set(stageAInvoices.map(invoice => invoice.source))).map(source => {
+                      const count = stageAInvoices.filter(invoice => invoice.source === source).length;
+                      return <button key={source} type="button" onClick={() => {
+                        const removed = stageAInvoices.filter(invoice => invoice.source === source);
+                        if (window.confirm(`إلغاء ترحيل ${removed.length} فاتورة من ${source}؟`)) onCancelStageAInvoices?.(removed);
+                      }} className="rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 font-medium text-red-700 hover:bg-red-100">إلغاء ترحيل {source} ({count})</button>;
+                    })}
+                    {selectedStageAInvoiceKeys.size > 0 && <button type="button" onClick={() => {
+                      const removed = stageAInvoices.filter(invoice => selectedStageAInvoiceKeys.has(`${invoice.source}:${invoice.id}`));
+                      if (window.confirm(`إلغاء ترحيل ${removed.length} فاتورة محددة؟`)) onCancelStageAInvoices?.(removed);
+                    }} className="rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 font-medium text-red-800">إلغاء المحدد ({selectedStageAInvoiceKeys.size})</button>}
+                    <button type="button" onClick={() => {
+                      if (window.confirm(`إلغاء ترحيل كل ${stageAInvoices.length} فاتورة مرحّلة؟`)) onCancelStageAInvoices?.(stageAInvoices);
+                    }} className="rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 font-medium text-red-800">إلغاء ترحيل الكل</button>
+                    <label className="flex items-center gap-2 text-muted-foreground">عدد السطور
+                      <select value={stageAInvoicePageSize} onChange={event => { setStageAInvoicePageSize(Number(event.target.value)); setStageAInvoicePage(1); }} className="rounded-lg border bg-white px-2 py-1.5 text-foreground">
+                        <option value={10}>10</option><option value={25}>25</option><option value={50}>50</option>
+                      </select>
+                    </label>
+                  </div>
                 </div>
                 <div className="space-y-2">
-                  {visibleStageAInvoices.map(invoice => <article key={`${invoice.source}:${invoice.id}`} className="rounded-xl border border-slate-200 bg-white p-3 sm:p-4">
+                  {visibleStageAInvoices.map(invoice => {
+                    const invoiceKey = `${invoice.source}:${invoice.id}`;
+                    return <article key={invoiceKey} className="rounded-xl border border-slate-200 bg-white p-3 sm:p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
                       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+                        <input type="checkbox" checked={selectedStageAInvoiceKeys.has(invoiceKey)} onChange={event => setSelectedStageAInvoiceKeys(previous => {
+                          const next = new Set(previous);
+                          if (event.target.checked) next.add(invoiceKey); else next.delete(invoiceKey);
+                          return next;
+                        })} aria-label={`تحديد فاتورة ${invoice.originalName}`} />
                         <strong className="text-sm">{invoice.databaseName || invoice.name || invoice.originalName}</strong>
                         <span className="text-xs text-muted-foreground">فاتورة #{invoice.invoiceNumber || "—"}</span>
                         <span className="text-xs text-muted-foreground">{invoice.category || invoice.source}</span>
                       </div>
-                      <span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${invoice.matched ? "bg-emerald-50 text-emerald-700" : "bg-red-50 text-red-700"}`}>{invoice.matched ? "مطابق" : "غير مطابق"}</span>
+                      <div className="flex items-center gap-2">
+                        <span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${invoice.matched ? "bg-emerald-50 text-emerald-700" : "bg-red-50 text-red-700"}`}>{invoice.matched ? "مطابق" : "غير مطابق"}</span>
+                        <button type="button" onClick={() => {
+                          if (window.confirm("إلغاء ترحيل هذه الفاتورة؟")) onCancelStageAInvoices?.([invoice]);
+                        }} className="rounded-lg border border-red-200 bg-red-50 px-2.5 py-1 text-[11px] font-medium text-red-700">إلغاء ترحيل الفاتورة</button>
+                      </div>
                     </div>
                     <div className="grid grid-cols-2 gap-x-4 gap-y-2 py-3 text-xs sm:grid-cols-4">
                       {[["رقم الزبون", invoice.customerNumber], ["رقم المستخدم", invoice.userId], ["التاريخ", invoice.invoiceDate], ["الوقت", invoice.registrationTime]].map(([label, value]) => <div key={label}><span className="text-muted-foreground">{label}: </span><span className="font-medium">{value || "—"}</span></div>)}
@@ -5880,7 +6035,8 @@ function ReportPage({
                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
                       {[["الإجمالي", invoice.invoiceTotal, "text-slate-900"], ["نقدي", invoice.cashAmount, "text-slate-900"], ["كارد / تطبيق", invoice.databaseAmount, "text-blue-700"], ["المتبقي", invoice.debtAmount, "text-slate-900"], ["الخصم", invoice.discountAmount, invoice.discountAmount > 0 ? "text-amber-700" : "text-slate-900"]].map(([label, value, tone]) => <div key={String(label)} className="rounded-lg bg-slate-50 px-2.5 py-2"><div className="text-[10px] text-muted-foreground">{label}</div><div className={`mt-1 font-mono text-xs font-semibold ${tone}`}>{fmtNum(Number(value))} ₪</div></div>)}
                     </div>
-                  </article>)}
+                  </article>;
+                  })}
                 </div>
                 {stageAInvoicePageCount > 1 && <div className="flex flex-wrap items-center justify-center gap-3 rounded-xl border bg-white p-3 text-xs">
                   <button type="button" onClick={() => setStageAInvoicePage(page => Math.max(1, page - 1))} disabled={currentStageAInvoicePage <= 1} className="rounded-lg border px-3 py-1.5 disabled:opacity-40">السابق</button>
@@ -6235,6 +6391,44 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
   const [cashFileSessionId, setCashFileSessionId] = useState(0);
   const [stageAInvoices, setStageAInvoices] = useState<StageAResult[]>([]);
   const [stageADatabaseSummary, setStageADatabaseSummary] = useState<StageASummary>({ databaseInvoiceCount: 0, databaseInvoiceTotal: 0, databaseCashTotal: 0, databaseDebtTotal: 0, databaseCardTotal: 0 });
+  const cancelStageAInvoices = (removed: StageAResult[]) => {
+    if (!removed.length) return;
+    const removedKeys = new Set(removed.map(invoice => `${invoice.source}:${invoice.id}`));
+    setStageAInvoices(previous => previous.filter(invoice => !removedKeys.has(`${invoice.source}:${invoice.id}`)));
+    void (async () => {
+      const stageSession = await storageGet<any>("stage_a_session", null);
+      if (stageSession) {
+        const removedSources = new Set(removed.map(invoice => invoice.source));
+        const sourceKeyByName: Record<string, string> = {
+          "بنك فلسطين": "bank",
+          "بال بي": "wallet",
+          "جوال بي": "jawwal",
+          "فيزا": "visa",
+        };
+        (stageSession.customInvoicePlatforms ?? []).forEach((platform: { id: string; name: string }) => {
+          sourceKeyByName[platform.name] = platform.id;
+        });
+        const clearedKeys = new Set(Array.from(removedSources).map(source => sourceKeyByName[source]).filter(Boolean));
+        clearedKeys.forEach(source => {
+          stageSession.invoiceFileNames[source] = "";
+          stageSession.invoiceFileCounts[source] = 0;
+          stageSession.invoiceFileSnapshots[source] = [];
+          stageSession.invoiceHeaders[source] = [];
+          stageSession.invoiceRows[source] = [];
+          stageSession.invoiceMaps[source] = { name: "", paidAmount: "", receivedAmount: "", accountType: "", date: "", registrationTime: "", reference: "", userId: "" };
+          stageSession.invoiceSwaps[source] = true;
+        });
+        stageSession.results = (stageSession.results ?? []).filter((invoice: StageAResult) => {
+          return !removedKeys.has(`${invoice.source}:${invoice.id}`);
+        });
+        await storageSet("stage_a_session", stageSession);
+      }
+      const cInvoices = await storageGet<StageAResult[]>("stage_c_invoices", []);
+      if (cInvoices.length) {
+        await storageSet("stage_c_invoices", cInvoices.filter(invoice => !removedKeys.has(`${invoice.source}:${invoice.id}`)));
+      }
+    })();
+  };
   const [walletBankFile, setWalletBankFile] = useState<File|null>(null);
   const [walletBankFileCount, setWalletBankFileCount] = useState(0);
   const [walletBankHeaders, setWalletBankHeaders] = useState<string[]>([]);
@@ -6290,6 +6484,8 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
   const fileImportControllers = useRef(new Set<AbortController>());
   const [error, setError]     = useState<string|null>(null);
   const [results, setResults] = useState<MatchResult[]|null>(null);
+  const [updatePreview, setUpdatePreview] = useState<StatementUpdatePreview | null>(null);
+  const [updatePreviewTab, setUpdatePreviewTab] = useState<"new" | "old" | "matches">("new");
   const [tab, setTab]         = useState<TabId>("saved");
   const [confirmedPlatformSummaryOpen, setConfirmedPlatformSummaryOpen] = useState(false);
 
@@ -6316,9 +6512,24 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
     key: string;
   } | null>(null);
   const [expandedUnmatchedCashier, setExpandedUnmatchedCashier] = useState<number|null>(null);
+  const [aiMatchEnabled, setAiMatchEnabled] = useState(false);
+  const [aiMatchLoading, setAiMatchLoading] = useState(false);
+  const [aiMatchError, setAiMatchError] = useState("");
+  const [aiMatchNotice, setAiMatchNotice] = useState("");
+  const [aiMatchSuggestions, setAiMatchSuggestions] = useState<AiMatchSuggestion[]>([]);
+  const aiMatchAbortController = useRef<AbortController | null>(null);
+  useEffect(() => {
+    aiMatchAbortController.current?.abort();
+    aiMatchAbortController.current = null;
+    setAiMatchLoading(false);
+    setAiMatchSuggestions([]);
+    setAiMatchError("");
+    setAiMatchNotice("");
+  }, [results]);
+  useEffect(() => () => aiMatchAbortController.current?.abort(), []);
   const [selectedPendingKeys, setSelectedPendingKeys] = useState<Set<string>>(new Set());
   const [selectedSavedIds, setSelectedSavedIds] = useState<Set<string>>(new Set());
-  const [nonReconBankTypeFilter, setNonReconBankTypeFilter] = useState("all");
+  const [nonReconBankTypeFilter, setNonReconBankTypeFilter] = useState<"all" | "merchant" | "pos" | "palpay" | "other">("all");
   const [selectedNonReconBankKeys, setSelectedNonReconBankKeys] = useState<Set<string>>(new Set());
   const [stageDBankInputs, setStageDBankInputs] = useState<StageDBankInput[]>([]);
   const [canUndoMatch, setCanUndoMatch] = useState(false);
@@ -6515,18 +6726,46 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
     controllers.forEach(controller => controller.abort());
   };
 
+  const openUpdatePreview = (
+    sourceName: string,
+    kind: StatementUpdatePreview["kind"],
+    headers: string[],
+    oldRows: Record<string, unknown>[],
+    mergedRows: Record<string, unknown>[],
+  ) => {
+    setUpdatePreview({
+      id: `${Date.now()}-${sourceName}`,
+      sourceName,
+      kind,
+      headers,
+      oldRows,
+      newRows: mergedRows.slice(oldRows.length),
+      matchResults: null,
+    });
+    setUpdatePreviewTab("new");
+  };
+
   const loadBank=async(files:File[],append:boolean|undefined,signal:AbortSignal)=>{
     setError(null);setResults(null);
     try {
       const previous=append&&bankRowsRaw.length?{fileName:bankFileSnapshots[0]?.label??bankFile?.name??"الكشف السابق",headers:bankHeaders,rows:bankRowsRaw}:undefined;
-      const {headers,rows,fileName}=await parseAndMergeFiles(files,"bank",signal,previous);
+      const {headers,rows,fileName,addedRowCount,skippedRowCount}=await parseAndMergeFiles(files,"bank",signal,previous);
       const mergedFileCount=(append&&bankRowsRaw.length?Math.max(1,bankFileCount):0)+files.length;
       setBankFile(files[0]);setBankFileCount(mergedFileCount);
-      setBankSwap(false);
+      if (!previous) setBankSwap(false);
       setBankH(headers);setBankRows(rows);
-      setBankMap({date:autoDetectBankDate(headers),desc:autoDetect(headers,HINTS.desc),debit:autoDetect(headers,HINTS.debit),credit:autoDetect(headers,HINTS.credit),accountType:autoDetect(headers,HINTS.accountType),ref:autoDetect(headers,HINTS.ref)});
-      setBankFileSessionId(id => id + 1);
+      setBankMap(current => ({
+        date:keepExistingColumn(!!previous,current.date,headers,autoDetectBankDate(headers)),
+        desc:keepExistingColumn(!!previous,current.desc,headers,autoDetect(headers,HINTS.desc)),
+        debit:keepExistingColumn(!!previous,current.debit,headers,autoDetect(headers,HINTS.debit)),
+        credit:keepExistingColumn(!!previous,current.credit,headers,autoDetect(headers,HINTS.credit)),
+        accountType:keepExistingColumn(!!previous,current.accountType,headers,autoDetect(headers,HINTS.accountType)),
+        ref:keepExistingColumn(!!previous,current.ref,headers,autoDetect(headers,HINTS.ref)),
+      }));
+      setBankFileSessionId(id => previous ? id : id + 1);
       setBankFileSnapshots(prev => [{ label: fileName, headers, rows, savedAt: new Date().toLocaleString("ar-SA"), fileCount: mergedFileCount }, ...prev].slice(0, 5));
+      if (append) setToast(`تم تحديث الكشف: إضافة ${addedRowCount} حركة جديدة وتجاوز ${skippedRowCount} مكررة.`);
+      if (append) openUpdatePreview(platformNames.bank, "transfer", headers, previous?.rows ?? [], rows);
     } catch(e){if(!signal.aborted)setError((e as Error).message);}
   };
   const loadCash=async(files:File[],append:boolean|undefined,signal:AbortSignal)=>{
@@ -6534,27 +6773,45 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
     setRejectedSpecialCashierIds(new Set());
     try {
       const previous=append&&cashRowsRaw.length?{fileName:cashFileSnapshots[0]?.label??cashFile?.name??"الكشف السابق",headers:cashHeaders,rows:cashRowsRaw}:undefined;
-      const {headers,rows,fileName}=await parseAndMergeFiles(files,"cash",signal,previous);
+      const {headers,rows,fileName,addedRowCount,skippedRowCount}=await parseAndMergeFiles(files,"cash",signal,previous);
       const mergedFileCount=(append&&cashRowsRaw.length?Math.max(1,cashFileCount):0)+files.length;
       setCashFile(files[0]);setCashFileCount(mergedFileCount);
-      setCashSwap(false);
+      if (!previous) setCashSwap(false);
       setCashH(headers);setCashRows(rows);
-      setCashMap({date:autoDetect(headers,HINTS.date),name:autoDetectInvoiceName(headers),debit:autoDetect(headers,HINTS.debit),credit:autoDetect(headers,HINTS.credit),accountType:autoDetect(headers,HINTS.accountType),ref:autoDetect(headers,HINTS.ref),userId:autoDetect(headers,HINTS.userId)});
-      setCashFileSessionId(id => id + 1);
+      setCashMap(current => ({
+        date:keepExistingColumn(!!previous,current.date,headers,autoDetect(headers,HINTS.date)),
+        name:keepExistingColumn(!!previous,current.name,headers,autoDetectInvoiceName(headers)),
+        debit:keepExistingColumn(!!previous,current.debit,headers,autoDetect(headers,HINTS.debit)),
+        credit:keepExistingColumn(!!previous,current.credit,headers,autoDetect(headers,HINTS.credit)),
+        accountType:keepExistingColumn(!!previous,current.accountType,headers,autoDetect(headers,HINTS.accountType)),
+        ref:keepExistingColumn(!!previous,current.ref,headers,autoDetect(headers,HINTS.ref)),
+        userId:keepExistingColumn(!!previous,current.userId,headers,autoDetect(headers,HINTS.userId)),
+      }));
+      setCashFileSessionId(id => previous ? id : id + 1);
       setCashFileSnapshots(prev => [{ label: fileName, headers, rows, savedAt: new Date().toLocaleString("ar-SA"), fileCount: mergedFileCount }, ...prev].slice(0, 5));
+      if (append) setToast(`تم تحديث الكشف: إضافة ${addedRowCount} حركة جديدة وتجاوز ${skippedRowCount} مكررة.`);
+      if (append) openUpdatePreview(`فواتير ${platformNames.bank}`, "invoice", headers, previous?.rows ?? [], rows);
     } catch(e){if(!signal.aborted)setError((e as Error).message);}
   };
   const loadWalletBank = async (files: File[], append:boolean|undefined, signal:AbortSignal) => {
     setError(null); setResults(null);
     try {
       const previous=append&&walletBankRows.length?{fileName:walletBankFileSnapshots[0]?.label??walletBankFile?.name??"الكشف السابق",headers:walletBankHeaders,rows:walletBankRows}:undefined;
-      const { headers, rows, fileName } = await parseAndMergeFiles(files,"bank",signal,previous);
+      const { headers, rows, fileName, addedRowCount, skippedRowCount } = await parseAndMergeFiles(files,"bank",signal,previous);
       const mergedFileCount=(append&&walletBankRows.length?Math.max(1,walletBankFileCount):0)+files.length;
       setWalletBankFile(files[0]);setWalletBankFileCount(mergedFileCount);
       setWalletBankHeaders(headers); setWalletBankRows(rows);
-      setWalletBankMap({ date:autoDetectBankDate(headers), desc:autoDetect(headers,HINTS.desc), debit:autoDetect(headers,HINTS.debit), credit:autoDetect(headers,HINTS.credit), ref:autoDetect(headers,HINTS.ref) });
-      setWalletBankFileSessionId(id => id + 1);
+      setWalletBankMap(current => ({
+        date:keepExistingColumn(!!previous,current.date,headers,autoDetectBankDate(headers)),
+        desc:keepExistingColumn(!!previous,current.desc,headers,autoDetect(headers,HINTS.desc)),
+        debit:keepExistingColumn(!!previous,current.debit,headers,autoDetect(headers,HINTS.debit)),
+        credit:keepExistingColumn(!!previous,current.credit,headers,autoDetect(headers,HINTS.credit)),
+        ref:keepExistingColumn(!!previous,current.ref,headers,autoDetect(headers,HINTS.ref)),
+      }));
+      setWalletBankFileSessionId(id => previous ? id : id + 1);
       setWalletBankFileSnapshots(prev => [{ label: fileName, headers, rows, savedAt: new Date().toLocaleString("ar-SA"), fileCount: mergedFileCount }, ...prev].slice(0, 5));
+      if (append) setToast(`تم تحديث كشف بال بي: إضافة ${addedRowCount} حركة جديدة وتجاوز ${skippedRowCount} مكررة.`);
+      if (append) openUpdatePreview(`حوالات ${platformNames.wallet}`, "transfer", headers, previous?.rows ?? [], rows);
     } catch (e) { if(!signal.aborted)setError((e as Error).message); }
   };
   const loadWalletCash = async (files: File[], append:boolean|undefined, signal:AbortSignal) => {
@@ -6562,13 +6819,22 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
     setRejectedSpecialCashierIds(new Set());
     try {
       const previous=append&&walletCashRows.length?{fileName:walletCashFileSnapshots[0]?.label??walletCashFile?.name??"الكشف السابق",headers:walletCashHeaders,rows:walletCashRows}:undefined;
-      const { headers, rows, fileName } = await parseAndMergeFiles(files,"cash",signal,previous);
+      const { headers, rows, fileName, addedRowCount, skippedRowCount } = await parseAndMergeFiles(files,"cash",signal,previous);
       const mergedFileCount=(append&&walletCashRows.length?Math.max(1,walletCashFileCount):0)+files.length;
       setWalletCashFile(files[0]);setWalletCashFileCount(mergedFileCount);
       setWalletCashHeaders(headers); setWalletCashRows(rows);
-      setWalletCashMap({ date:autoDetect(headers,HINTS.date), name:autoDetectInvoiceName(headers), debit:autoDetect(headers,HINTS.debit), credit:autoDetect(headers,HINTS.credit), ref:autoDetect(headers,HINTS.ref), userId:autoDetect(headers,HINTS.userId) });
-      setWalletCashFileSessionId(id => id + 1);
+      setWalletCashMap(current => ({
+        date:keepExistingColumn(!!previous,current.date,headers,autoDetect(headers,HINTS.date)),
+        name:keepExistingColumn(!!previous,current.name,headers,autoDetectInvoiceName(headers)),
+        debit:keepExistingColumn(!!previous,current.debit,headers,autoDetect(headers,HINTS.debit)),
+        credit:keepExistingColumn(!!previous,current.credit,headers,autoDetect(headers,HINTS.credit)),
+        ref:keepExistingColumn(!!previous,current.ref,headers,autoDetect(headers,HINTS.ref)),
+        userId:keepExistingColumn(!!previous,current.userId,headers,autoDetect(headers,HINTS.userId)),
+      }));
+      setWalletCashFileSessionId(id => previous ? id : id + 1);
       setWalletCashFileSnapshots(prev => [{ label: fileName, headers, rows, savedAt: new Date().toLocaleString("ar-SA"), fileCount: mergedFileCount }, ...prev].slice(0, 5));
+      if (append) setToast(`تم تحديث كشف بال بي: إضافة ${addedRowCount} حركة جديدة وتجاوز ${skippedRowCount} مكررة.`);
+      if (append) openUpdatePreview(`فواتير ${platformNames.wallet}`, "invoice", headers, previous?.rows ?? [], rows);
     } catch (e) { if(!signal.aborted)setError((e as Error).message); }
   };
   const loadJawwalBank = async (files: File[], append:boolean|undefined, signal:AbortSignal) => {
@@ -6577,42 +6843,53 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
       const previous=append&&jawwalBankRows.length?{fileName:jawwalBankFileSnapshots[0]?.label??jawwalBankFile?.name??"الكشف السابق",headers:jawwalBankHeaders,rows:jawwalBankRows}:undefined;
       const merged = await parseAndMergeFiles(files,"jawwalBank",signal,previous);
       const { headers, rows } = cleanJawwalPayLedger(merged.headers, merged.rows);
-      const { fileName } = merged;
+      const { fileName, addedRowCount, skippedRowCount } = merged;
       const mergedFileCount=(append&&jawwalBankRows.length?Math.max(1,jawwalBankFileCount):0)+files.length;
       setJawwalBankFile(files[0]);setJawwalBankFileCount(mergedFileCount);
-      setJawwalBankSwap(true);
+      if (!previous) setJawwalBankSwap(true);
       setJawwalBankHeaders(headers); setJawwalBankRows(rows);
       const totalAmount = autoDetect(headers, HINTS.totalAmount);
       const direction = autoDetect(headers, HINTS.direction);
       const debit = autoDetect(headers, HINTS.debit);
       const credit = autoDetect(headers, HINTS.credit);
-      setJawwalBankMap({
-        date: autoDetectBankDate(headers),
-        desc: autoDetectJawwalSender(headers),
-        debit: debit === direction ? "" : debit,
-        credit: credit === direction ? "" : credit,
-        ref: autoDetect(headers, HINTS.ref),
-        totalAmount,
-        movementAmount: autoDetect(headers, HINTS.movementAmount),
-        direction,
-        movementType: autoDetect(headers, ["نوع الحركة", "transaction type"]),
-      });
-      setJawwalBankFileSessionId(id => id + 1);
+      setJawwalBankMap(current => ({
+        date: keepExistingColumn(!!previous,current.date,headers,autoDetectJawwalBankDate(headers)),
+        desc: keepExistingColumn(!!previous,current.desc,headers,autoDetectJawwalSender(headers)),
+        debit: keepExistingColumn(!!previous,current.debit,headers,debit === direction ? "" : debit),
+        credit: keepExistingColumn(!!previous,current.credit,headers,credit === direction ? "" : credit),
+        ref: keepExistingColumn(!!previous,current.ref,headers,autoDetect(headers, HINTS.ref)),
+        totalAmount: keepExistingColumn(!!previous,current.totalAmount,headers,totalAmount),
+        movementAmount: keepExistingColumn(!!previous,current.movementAmount,headers,autoDetect(headers, HINTS.movementAmount)),
+        direction: keepExistingColumn(!!previous,current.direction,headers,direction),
+        movementType: keepExistingColumn(!!previous,current.movementType,headers,autoDetect(headers, ["نوع الحركة", "transaction type"])),
+      }));
+      setJawwalBankFileSessionId(id => previous ? id : id + 1);
       setJawwalBankFileSnapshots(prev => [{ label: fileName, headers, rows, savedAt: new Date().toLocaleString("ar-SA"), fileCount: mergedFileCount }, ...prev].slice(0, 5));
+      if (append) setToast(`تم تحديث كشف جوال بي: إضافة ${addedRowCount} حركة جديدة وتجاوز ${skippedRowCount} مكررة.`);
+      if (append) openUpdatePreview(`حوالات ${platformNames.jawwal}`, "transfer", headers, previous?.rows ?? [], rows);
     } catch (e) { if(!signal.aborted)setError((e as Error).message); }
   };
   const loadJawwalCash = async (files: File[], append:boolean|undefined, signal:AbortSignal) => {
     setError(null); setResults(null);
     try {
       const previous=append&&jawwalCashRows.length?{fileName:jawwalCashFileSnapshots[0]?.label??jawwalCashFile?.name??"الكشف السابق",headers:jawwalCashHeaders,rows:jawwalCashRows}:undefined;
-      const { headers, rows, fileName } = await parseAndMergeFiles(files,"cash",signal,previous);
+      const { headers, rows, fileName, addedRowCount, skippedRowCount } = await parseAndMergeFiles(files,"cash",signal,previous);
       const mergedFileCount=(append&&jawwalCashRows.length?Math.max(1,jawwalCashFileCount):0)+files.length;
       setJawwalCashFile(files[0]);setJawwalCashFileCount(mergedFileCount);
-      setJawwalCashSwap(false);
+      if (!previous) setJawwalCashSwap(false);
       setJawwalCashHeaders(headers); setJawwalCashRows(rows);
-      setJawwalCashMap({ date:autoDetect(headers,HINTS.date), name:autoDetectInvoiceName(headers), debit:autoDetect(headers,HINTS.debit), credit:autoDetect(headers,HINTS.credit), ref:autoDetect(headers,HINTS.ref), userId:autoDetect(headers,HINTS.userId) });
-      setJawwalCashFileSessionId(id => id + 1);
+      setJawwalCashMap(current => ({
+        date:keepExistingColumn(!!previous,current.date,headers,autoDetect(headers,HINTS.date)),
+        name:keepExistingColumn(!!previous,current.name,headers,autoDetectInvoiceName(headers)),
+        debit:keepExistingColumn(!!previous,current.debit,headers,autoDetect(headers,HINTS.debit)),
+        credit:keepExistingColumn(!!previous,current.credit,headers,autoDetect(headers,HINTS.credit)),
+        ref:keepExistingColumn(!!previous,current.ref,headers,autoDetect(headers,HINTS.ref)),
+        userId:keepExistingColumn(!!previous,current.userId,headers,autoDetect(headers,HINTS.userId)),
+      }));
+      setJawwalCashFileSessionId(id => previous ? id : id + 1);
       setJawwalCashFileSnapshots(prev => [{ label: fileName, headers, rows, savedAt: new Date().toLocaleString("ar-SA"), fileCount: mergedFileCount }, ...prev].slice(0, 5));
+      if (append) setToast(`تم تحديث كشف جوال بي: إضافة ${addedRowCount} حركة جديدة وتجاوز ${skippedRowCount} مكررة.`);
+      if (append) openUpdatePreview(`فواتير ${platformNames.jawwal}`, "invoice", headers, previous?.rows ?? [], rows);
     } catch (e) { if(!signal.aborted)setError((e as Error).message); }
   };
   const loadCustomSource = async (platformId: number, slot: "transfer" | "invoice", files: File[], signal:AbortSignal) => {
@@ -6724,20 +7001,28 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
     [jawwalBankHeaders, jawwalBankRows]
   );
   const parseJawwalBankRows = useMemo(():BankRow[] => {
-    const senderDataColumn = autoDetectJawwalSender(jawwalBankHeaders);
+    const senderDataColumn = findJawwalHeader(jawwalBankHeaders, ["بيانات المرسل", "sender data", "sender phone", "sender number"]);
+    const senderDetailsColumn = findJawwalHeader(jawwalBankHeaders, ["تفاصيل المرسل", "sender details"]);
+    const recipientDataColumn = findJawwalHeader(jawwalBankHeaders, ["بيانات المستقبل", "recipient data", "receiver data", "recipient phone", "receiver phone"]);
+    const recipientDetailsColumn = findJawwalHeader(jawwalBankHeaders, ["تفاصيل المستقبل", "recipient details", "receiver details"]);
     return jawwalBankRows.map((r,i): BankRow | null => {
     if (!isJawwalPayLedgerMovement(jawwalBankHeaders, r)) return null;
     const original = resolveDebitCredit(r, jawwalBankMap.debit, jawwalBankMap.credit, false);
     const amountColumn = jawwalBankOptions.useTotalAmount ? jawwalBankMap.totalAmount : jawwalBankMap.movementAmount;
     const useMappedAmount = !!amountColumn;
     const amount = useMappedAmount ? Math.abs(toNum(r[amountColumn])) : original.rawAmount;
-    const direction = jawwalBankOptions.readDebitCredit && jawwalBankMap.direction
+    const rawDirection = jawwalBankMap.direction
       ? String(r[jawwalBankMap.direction] ?? "").trim().toLowerCase()
       : "";
+    const direction = jawwalBankOptions.readDebitCredit && jawwalBankMap.direction ? rawDirection : "";
     const transactionTypeColumn = jawwalBankMap.movementType || autoDetect(jawwalBankHeaders, ["نوع الحركة", "transaction type"]);
     const transactionType = transactionTypeColumn ? String(r[transactionTypeColumn] ?? "").trim().toLowerCase() : "";
     const isCredit = /دائن|credit/.test(direction);
     const isDebit = /مدين|debit/.test(direction);
+    const isCreditSide = /دائن|credit/.test(rawDirection) ||
+      (!/مدين|debit/.test(rawDirection) && original.credit > 0);
+    const isDebitSide = /مدين|debit/.test(rawDirection) ||
+      (!/دائن|credit/.test(rawDirection) && original.debit > 0);
     const type: BankRow["type"] = original.rawAmount > 0
       ? original.type
       : isCredit ? "مدفوع" : isDebit ? "مستلم" : original.type;
@@ -6750,11 +7035,24 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
     }
     const rawAmount = amount;
     if (!rawAmount) return null;
-    const senderData = senderDataColumn ? String(r[senderDataColumn] ?? "").trim() : "";
+    const readJawwalText = (column: string) =>
+      String(cleanStatementText(String(column ? (r[column] ?? "") : "")) ?? "").trim();
+    const senderData = readJawwalText(senderDataColumn);
+    const partyColumns = isCreditSide
+      ? [senderDetailsColumn, senderDataColumn]
+      : isDebitSide
+        ? [recipientDetailsColumn, recipientDataColumn]
+        : [];
+    const partyParts = partyColumns.map(readJawwalText).filter(Boolean);
+    const uniquePartyParts = partyParts.filter((value, index) =>
+      partyParts.findIndex(candidate => normalizeColumnName(candidate) === normalizeColumnName(value)) === index
+    );
+    const mappedDescription = readJawwalText(jawwalBankMap.desc);
+    const description = uniquePartyParts.join(" · ") || mappedDescription;
     return {
       id: 4000000 + i,
       date:fmtDate(jawwalBankMap.date ? r[jawwalBankMap.date] : ""),
-      description:String(cleanStatementText(senderData || String(jawwalBankMap.desc ? r[jawwalBankMap.desc] : "")) ?? "").trim(),
+      description,
       senderData,
       debit, credit, rawAmount,
       totalAmount: jawwalBankMap.totalAmount ? Math.abs(toNum(r[jawwalBankMap.totalAmount])) : undefined,
@@ -7480,11 +7778,239 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
     return map;
   }, [uCashierRows, unmatchedBankForSuggestions, rejectedPairs, savedKeys, claimedNames, nameAliases]);
 
+  const aiMatchCandidatePairs = useMemo(() => {
+    const candidates: AiMatchCandidatePair[] = [];
+    const cashiers = uCashierRows.map((row: any) => row.cashier as CashierRow);
+    for (const cashier of cashiers) {
+      for (const bank of unmatchedBankForSuggestions) {
+        if (cashier.type !== bank.type) continue;
+        const amountDifference = Math.abs(cashier.matchAmount - bank.rawAmount);
+        if (amountDifference > 2) continue;
+        if (wasPairRejected(rejectedPairs, cashier, bank) || savedKeys.has(transactionPairKey(cashier, bank))) continue;
+        const cashierKey = transactionKey(cashier);
+        const owner = suggestionOwnerMap.get(transactionKey(bank));
+        if (owner && owner.cashierKey !== cashierKey) continue;
+        if (!scoreCandidate(cashier, bank, claimedNames, nameAliases)) continue;
+        const nameMatch = advancedMatchCheck(cashier.name, bank.description);
+        const hasSavedAlias = !!nameAliases[smartNameKey(cashier.name)] &&
+          bank.description.split("/").some(segment =>
+            smartNameKey(segment) === nameAliases[smartNameKey(cashier.name)]
+          );
+        const hasPhoneMatch = jawwalInvoicePhoneMatches(cashier, bank);
+        const cashierVisaNumber = visaNumberFromRow(cashier);
+        const bankVisaNumber = visaNumberFromRow(bank);
+        const hasVisaMatch = !!cashierVisaNumber && cashierVisaNumber === bankVisaNumber;
+        if (!hasSavedAlias && !hasPhoneMatch && !hasVisaMatch &&
+            !["exact", "firstSecond", "fourthName"].includes(nameMatch.matchType)) continue;
+        candidates.push({
+          cashierKey,
+          bankKey: transactionKey(bank),
+          cashier: {
+            description: [cashier.name, cashier.notes].filter(Boolean).join(" | ").slice(0, 200),
+            amount: roundReportAmount(cashier.matchAmount),
+            type: cashier.type,
+            date: (cashier.date || "").slice(0, 40),
+            accountType: (cashier.accountType || "").slice(0, 80),
+          },
+          bank: {
+            description: bank.description.slice(0, 200),
+            amount: roundReportAmount(bank.rawAmount),
+            type: bank.type,
+            date: (bank.date || "").slice(0, 40),
+            accountType: (bank.accountType || "").slice(0, 80),
+          },
+          amountDifference: roundReportAmount(amountDifference),
+        });
+      }
+    }
+    return candidates
+      .sort((left, right) =>
+        left.amountDifference - right.amountDifference ||
+        Number(left.cashier.date !== left.bank.date) - Number(right.cashier.date !== right.bank.date)
+      )
+      .slice(0, 40);
+  }, [uCashierRows, unmatchedBankForSuggestions, rejectedPairs, savedKeys, suggestionOwnerMap, claimedNames, nameAliases]);
+
+  const toggleAiMatch = () => {
+    if (aiMatchEnabled) {
+      aiMatchAbortController.current?.abort();
+      aiMatchAbortController.current = null;
+      setAiMatchEnabled(false);
+      setAiMatchLoading(false);
+      setAiMatchSuggestions([]);
+      setAiMatchError("");
+      setAiMatchNotice("");
+      return;
+    }
+    setAiMatchEnabled(true);
+    setAiMatchSuggestions([]);
+    setAiMatchError("");
+  };
+
+  const requestAiMatchSuggestions = async () => {
+    if (!aiMatchEnabled || aiMatchLoading) return;
+    if (!aiMatchCandidatePairs.length) {
+      setAiMatchError("لم نجد أزواجاً تجمع نوع الحركة والمبلغ المناسب مع دليل كافٍ على الاسم أو الهاتف أو المرجع.");
+      return;
+    }
+
+    const controller = new AbortController();
+    aiMatchAbortController.current = controller;
+    setAiMatchLoading(true);
+    setAiMatchError("");
+    setAiMatchNotice("");
+    setAiMatchSuggestions([]);
+    try {
+      const response = await fetch("/api/documents/ai", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          action: "reconcile",
+          text: JSON.stringify({ pairs: aiMatchCandidatePairs }),
+        }),
+      });
+      const payload = await response.json() as { result?: unknown; error?: string };
+      if (!response.ok) throw new Error(payload.error || `تعذر طلب اقتراحات AI (HTTP ${response.status}).`);
+      if (typeof payload.result !== "string" || !payload.result.trim()) throw new Error("أعاد AI نتيجة فارغة.");
+
+      const firstBrace = payload.result.indexOf("{");
+      const lastBrace = payload.result.lastIndexOf("}");
+      if (firstBrace < 0 || lastBrace <= firstBrace) throw new Error("أعاد AI اقتراحات بصيغة غير مفهومة.");
+      const decoded = JSON.parse(payload.result.slice(firstBrace, lastBrace + 1)) as unknown;
+      if (!decoded || typeof decoded !== "object" || !Array.isArray((decoded as { suggestions?: unknown }).suggestions)) {
+        throw new Error("أعاد AI نتيجة لا تطابق صيغة الاقتراحات المطلوبة.");
+      }
+
+      const candidateByPair = new Map(aiMatchCandidatePairs.map(pair => [
+        JSON.stringify([pair.cashierKey, pair.bankKey]),
+        pair,
+      ]));
+      const usedCashiers = new Set<string>();
+      const usedBanks = new Set<string>();
+      const suggestions: AiMatchSuggestion[] = [];
+      for (const item of (decoded as { suggestions: unknown[] }).suggestions) {
+        if (!item || typeof item !== "object") continue;
+        const suggestion = item as Record<string, unknown>;
+        if (typeof suggestion.cashierKey !== "string" || typeof suggestion.bankKey !== "string") continue;
+        const confidence = Number(suggestion.confidence);
+        const reason = typeof suggestion.reason === "string" ? suggestion.reason.trim().slice(0, 300) : "";
+        const pairKey = JSON.stringify([suggestion.cashierKey, suggestion.bankKey]);
+        const pair = candidateByPair.get(pairKey);
+        if (!pair || !Number.isFinite(confidence) || confidence < 65 || confidence > 100 || !reason) continue;
+        if (pair.cashier.type !== pair.bank.type || pair.amountDifference > 2) continue;
+        const cashier = uCashierRows
+          .map((row: any) => row.cashier as CashierRow)
+          .find((row: CashierRow) => transactionKey(row) === pair.cashierKey);
+        const bank = unmatchedBankForSuggestions.find(row => transactionKey(row) === pair.bankKey);
+        if (!cashier || !bank) continue;
+        const verifiedMatch = scoreCandidate(cashier, bank, claimedNames, nameAliases);
+        if (!verifiedMatch) continue;
+        if (usedCashiers.has(pair.cashierKey) || usedBanks.has(pair.bankKey)) continue;
+        usedCashiers.add(pair.cashierKey);
+        usedBanks.add(pair.bankKey);
+        suggestions.push({
+          cashierKey: pair.cashierKey,
+          bankKey: pair.bankKey,
+          confidence: Math.min(Math.round(confidence), Math.round(verifiedMatch.score * 100)),
+          reason: verifiedMatch.reason,
+        });
+      }
+      if (controller.signal.aborted) return;
+      setAiMatchSuggestions(suggestions);
+      if (!suggestions.length) {
+        setAiMatchNotice("لم يجد AI اقتراحاً يجتاز فحص المطابقة المحلي؛ لن نقترح اعتماداً على المبلغ وحده.");
+        return;
+      }
+
+      const currentCashiers = uCashierRows.map((row: any) => row.cashier as CashierRow);
+      const pendingAiMatches: MatchResult[] = [];
+      for (const suggestion of suggestions) {
+        const cashier = currentCashiers.find(row => transactionKey(row) === suggestion.cashierKey);
+        const bank = unmatchedBankForSuggestions.find(row => transactionKey(row) === suggestion.bankKey);
+        if (!cashier || !bank) continue;
+        const verifiedMatch = scoreCandidate(cashier, bank, claimedNames, nameAliases);
+        if (!verifiedMatch) continue;
+        const amountDiff = Math.abs(cashier.matchAmount - bank.rawAmount);
+        pendingAiMatches.push({
+          type: "pending",
+          cashier,
+          bank,
+          isApprox: verifiedMatch.matchType !== "exact",
+          isExactAmount: amountDiff <= 0.01,
+          matchType: "ai",
+          amountDiff,
+          accountTypeDiff: accountTypesDiffer(cashier.accountType, bank.accountType),
+          movementTypeDiff: cashier.type !== bank.type,
+          matchScore: Math.min(suggestion.confidence, Math.round(verifiedMatch.score * 100)),
+          matchReason: `اقتراح AI بانتظار التأكيد · ${verifiedMatch.reason}`,
+          aiSuggested: true,
+        });
+      }
+      if (!pendingAiMatches.length) {
+        setAiMatchNotice("تغيّرت الحركات أثناء إعداد الاقتراح؛ لم تتم إضافة شيء إلى المنتظر.");
+        return;
+      }
+
+      const suggestedCashierKeys = new Set(pendingAiMatches.map(
+        (match) => transactionKey((match as Extract<MatchResult, { type: "pending" }>).cashier)
+      ));
+      const suggestedBankKeys = new Set(pendingAiMatches.map(
+        (match) => transactionKey((match as Extract<MatchResult, { type: "pending" }>).bank)
+      ));
+      setResults(previous => {
+        if (!previous) return previous;
+        const remaining = previous.filter(result => {
+          if (result.type === "unmatchedCashier") {
+            return !suggestedCashierKeys.has(transactionKey(result.cashier));
+          }
+          if (result.type === "unmatchedBank") {
+            return !suggestedBankKeys.has(transactionKey(result.bank));
+          }
+          return true;
+        });
+        return [...pendingAiMatches, ...remaining];
+      });
+      setAiMatchEnabled(false);
+      setPage("main");
+      setTab("pending");
+      setToast(`أُضيف ${pendingAiMatches.length} اقتراح AI إلى «المنتظر». راجعها ثم احفظ ما تؤكده فقط.`);
+    } catch (cause) {
+      if (cause instanceof DOMException && cause.name === "AbortError") return;
+      setAiMatchError(cause instanceof Error ? cause.message : "تعذر الحصول على اقتراحات المطابقة.");
+    } finally {
+      if (aiMatchAbortController.current === controller) {
+        aiMatchAbortController.current = null;
+        setAiMatchLoading(false);
+      }
+    }
+  };
+
   const rerun = useCallback(() => {
     if (!reconciliationBankRows.length || !reconciliationCashierRows.length) return;
     const res = reconcile(reconciliationBankRows, reconciliationCashierRows, manualGroups, savedMatches, rejectedPairs, visaCashierIds, jawwalPayCashierIds, mahmoudWalletCashierIds, amountTolerancePercent, nameAliases, platformNames.jawwal);
     setResults(res);
   }, [reconciliationBankRows, reconciliationCashierRows, manualGroups, savedMatches, rejectedPairs, visaCashierIds, jawwalPayCashierIds, mahmoudWalletCashierIds, amountTolerancePercent, nameAliases, platformNames.jawwal]);
+
+  useEffect(() => {
+    if (!updatePreview || updatePreview.matchResults !== null) return;
+    const previewResults = reconcile(
+      reconciliationBankRows,
+      reconciliationCashierRows,
+      manualGroups,
+      savedMatches,
+      rejectedPairs,
+      visaCashierIds,
+      jawwalPayCashierIds,
+      mahmoudWalletCashierIds,
+      amountTolerancePercent,
+      nameAliases,
+      platformNames.jawwal,
+    );
+    setUpdatePreview(current => current?.id === updatePreview.id
+      ? { ...current, matchResults: previewResults }
+      : current);
+  }, [updatePreview, reconciliationBankRows, reconciliationCashierRows, manualGroups, savedMatches, rejectedPairs, visaCashierIds, jawwalPayCashierIds, mahmoudWalletCashierIds, amountTolerancePercent, nameAliases, platformNames.jawwal]);
 
   const run = async() => {
     setError(null);
@@ -7893,7 +8419,7 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
     skipNextAutoReconcile.current = false;
   };
 
-  const handleSaveMatchesBulk = (pairs: Array<{cashier: CashierRow; bank: BankRow}>) => {
+  const handleSaveMatchesBulk = (pairs: Array<{cashier: CashierRow; bank: BankRow; note?: string}>) => {
     if (!pairs.length) return;
     const newSaved: SavedMatch[] = [];
     const usedCashiers = new Set(savedCashierIds);
@@ -7902,7 +8428,7 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
     let skipped = 0;
     let duplicateSkipped = 0;
     const conflictDetails: string[] = [];
-    pairs.forEach(({cashier: cashierRow, bank: bankRow}) => {
+    pairs.forEach(({cashier: cashierRow, bank: bankRow, note}) => {
       const cashierKey = transactionKey(cashierRow);
       const bankKey = transactionKey(bankRow);
       const pairKey = `${cashierKey}-${bankKey}`;
@@ -7951,7 +8477,7 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
         amount: bankRow.rawAmount, type: cashierRow.type, bankType: bankRow.type,
         date: new Date().toLocaleDateString("ar-SA"),
         savedAt: new Date().toLocaleString("ar-SA"),
-        note: autoNote, isAmountDiff, isPhoneDiff, isNameDiff, isManual: true, isAccountTypeDiff, isDateDiff,
+        note: [autoNote, note].filter(Boolean).join(" | ") || undefined, isAmountDiff, isPhoneDiff, isNameDiff, isManual: true, isAccountTypeDiff, isDateDiff,
         matchScore: Math.round(nameSim(cashierRow.name, bankRow.description) * 100),
         editorNotes: undefined,
         bankAccountType: bankRow.accountType, cashierAccountType: cashierRow.accountType
@@ -8186,8 +8712,8 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
     handleReplaceCashier(bankRow, oldCashier, newCashier);
   };
 
-  const handleAcceptSuggestion = (cashierRow: CashierRow, bankRow: BankRow) => {
-    handleSaveMatch(cashierRow, bankRow);
+  const handleAcceptSuggestion = (cashierRow: CashierRow, bankRow: BankRow, note?: string) => {
+    handleSaveMatch(cashierRow, bankRow, note);
     setExpandedUnmatchedCashier(null);
   };
 
@@ -8198,6 +8724,24 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
     next.add(pairKey);
     setRejected(next);
     setExpandedUnmatchedCashier(cashierRow.id);
+  };
+
+  const handleAcceptAiMatch = (cashierRow: CashierRow, bankRow: BankRow, suggestion: AiMatchSuggestion) => {
+    handleAcceptSuggestion(
+      cashierRow,
+      bankRow,
+      `اقتراح AI (تقدير ${suggestion.confidence}%): ${suggestion.reason}`,
+    );
+    setAiMatchSuggestions(previous => previous.filter(item =>
+      item.cashierKey !== suggestion.cashierKey && item.bankKey !== suggestion.bankKey
+    ));
+  };
+
+  const handleRejectAiMatch = (cashierRow: CashierRow, bankRow: BankRow) => {
+    handleRejectSuggestion(cashierRow, bankRow);
+    setAiMatchSuggestions(previous => previous.filter(item =>
+      item.cashierKey !== transactionKey(cashierRow) && item.bankKey !== transactionKey(bankRow)
+    ));
   };
 
   const handleAddGroup = (g: ManualMatchGroup): boolean => {
@@ -8671,16 +9215,28 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
   const visibleFilteredNonReconciliationBankRows = visibleNonReconciliationBankRows.filter(({ reason }) =>
     nonReconBankTypeFilter === "all" ||
     (nonReconBankTypeFilter === "merchant" && reason === "عمولات المشتريات والتجار") ||
-    (nonReconBankTypeFilter === "other" && reason !== "عمولات المشتريات والتجار")
+    (nonReconBankTypeFilter === "pos" && reason === "عمليات نقاط البيع والعمولات") ||
+    (nonReconBankTypeFilter === "palpay" && reason === "عمولات بال بي") ||
+    (nonReconBankTypeFilter === "other" &&
+      reason !== "عمولات المشتريات والتجار" &&
+      reason !== "عمليات نقاط البيع والعمولات" &&
+      reason !== "عمولات بال بي")
   );
   const visibleMerchantRows = visibleFilteredNonReconciliationBankRows.filter(({ reason }) =>
     reason === "عمولات المشتريات والتجار"
   );
-  const visibleMerchantTotals = visibleMerchantRows.reduce((totals, { bank }) => ({
+  const visibleNonReconBankTotals = visibleFilteredNonReconciliationBankRows.reduce((totals, { bank }) => ({
     amount: totals.amount + bank.rawAmount,
     debit: totals.debit + bank.debit,
     credit: totals.credit + bank.credit,
   }), { amount: 0, debit: 0, credit: 0 });
+  const nonReconBankTypeLabel = {
+    all: "كل الحركات المستبعدة",
+    merchant: "مشتريات عمولة التجار",
+    pos: "عمليات نقاط البيع والعمولات",
+    palpay: "عمولات بال بي",
+    other: "باقي الحركات المستبعدة",
+  }[nonReconBankTypeFilter];
   const merchantHeldBankItems = heldItems.filter(item =>
     item.kind === "bank" && isMerchantPurchaseDescription((item.data as BankRow).description)
   );
@@ -9617,6 +10173,7 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
       onToggleCrossChannelTransfer={toggleCrossChannelTransfer}
       stageAInvoices={stageAInvoices}
       stageADatabaseSummary={stageADatabaseSummary}
+      onCancelStageAInvoices={cancelStageAInvoices}
       bankSplits={bankSplits}
       cutoffBatches={cutoffBatches}
       clearingGroups={clearingGroups}
@@ -9639,6 +10196,16 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
         onBack={() => setPage("main")}
         onOpenReference={handleOpenReference}
         assistantSkipRef={assistantSkipRef}
+        aiMatchEnabled={aiMatchEnabled}
+        aiMatchLoading={aiMatchLoading}
+        aiMatchError={aiMatchError}
+        aiMatchNotice={aiMatchNotice}
+        aiMatchSuggestions={aiMatchSuggestions}
+        aiMatchCandidateCount={aiMatchCandidatePairs.length}
+        onToggleAiMatch={toggleAiMatch}
+        onRequestAiMatch={() => void requestAiMatchSuggestions()}
+        onAcceptAiMatch={handleAcceptAiMatch}
+        onRejectAiMatch={handleRejectAiMatch}
       /></>
     );
   }
@@ -9748,7 +10315,11 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
   const handleSaveSelectedPending = () => {
     const pairs = pendingRows
       .filter((r:any) => selectedPendingKeys.has(transactionPairKey(r.cashier, r.bank)))
-      .map((r:any) => ({ cashier: r.cashier as CashierRow, bank: r.bank as BankRow }));
+      .map((r:any) => ({
+        cashier: r.cashier as CashierRow,
+        bank: r.bank as BankRow,
+        note: r.aiSuggested ? r.matchReason : undefined,
+      }));
     handleSaveMatchesBulk(pairs);
   };
 
@@ -10245,7 +10816,7 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
             <DropZone file={jawwalBankFile} fileCount={jawwalBankFileCount} onFiles={(files, append) => trackFileImport(signal => loadJawwalBank(files, append, signal))} onClear={() => { setJawwalBankFile(null); setJawwalBankFileCount(0); setJawwalBankHeaders([]); setJawwalBankRows([]); setResults(null); }} headers={cleanedJawwalBankDataset.headers} rows={cleanedJawwalBankDataset.rows} />
             {jawwalBankHeaders.length > 0 && <div className="grid grid-cols-2 gap-2">
               <Sel label="التاريخ" headers={jawwalBankHeaders} value={jawwalBankMap.date} onChange={v => setJawwalBankMap(m => ({ ...m, date:v }))} />
-              <Sel label="بيانات المرسل (للمطابقة مع الفواتير)" headers={jawwalBankHeaders} value={jawwalBankMap.desc} onChange={v => setJawwalBankMap(m => ({ ...m, desc:v }))} />
+              <Sel label="بيان الطرف (مرسل للدائن ومستقبل للمدين)" headers={jawwalBankHeaders} value={jawwalBankMap.desc} onChange={v => setJawwalBankMap(m => ({ ...m, desc:v }))} />
               <Sel label="عمود المبلغ الكلي" headers={jawwalBankHeaders} value={jawwalBankMap.totalAmount} onChange={v => setJawwalBankMap(m => ({ ...m, totalAmount:v }))} />
               <Sel label="المبلغ البديل عند إيقاف الكلي" headers={jawwalBankHeaders} value={jawwalBankMap.movementAmount} onChange={v => setJawwalBankMap(m => ({ ...m, movementAmount:v }))} />
               <Sel label="نوع الحركة" headers={jawwalBankHeaders} value={jawwalBankMap.movementType} onChange={v => setJawwalBankMap(m => ({ ...m, movementType:v }))} />
@@ -10298,7 +10869,7 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
                           const debit = autoDetect(s.headers, HINTS.debit);
                           const credit = autoDetect(s.headers, HINTS.credit);
                           setJawwalBankMap({
-                            date: autoDetectBankDate(s.headers),
+                            date: autoDetectJawwalBankDate(s.headers),
                             desc: autoDetectJawwalSender(s.headers),
                             debit: debit === direction ? "" : debit,
                             credit: credit === direction ? "" : credit,
@@ -10523,6 +11094,32 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
 
             <div className="border rounded-xl bg-card overflow-hidden">
               <FilterBar search={resultSearch} onSearch={setResultSearch} type={resultType} onType={setResultType} accountChannel={resultAccountChannel} onAccountChannel={setResultAccountChannel} minAmount={minAmount} onMinAmount={setMinAmount} maxAmount={maxAmount} onMaxAmount={setMaxAmount} />
+              {!!stageAInvoices.length && (
+                <div className="flex flex-wrap items-center gap-2 border-b border-red-100 bg-red-50/50 px-3 py-2.5">
+                  <span className="text-xs font-semibold text-red-900">إلغاء ترحيل فواتير المنصات:</span>
+                  {[
+                    platformNames.bank,
+                    platformNames.wallet,
+                    platformNames.jawwal,
+                    "فيزا",
+                    ...customPlatforms.map(platform => platform.name),
+                  ].filter((source, index, sources) => sources.indexOf(source) === index).map(source => {
+                    const count = stageAInvoices.filter(invoice => invoice.source === source).length;
+                    if (!count) return null;
+                    return <button key={source} type="button" onClick={() => {
+                      const removed = stageAInvoices.filter(invoice => invoice.source === source);
+                      if (window.confirm(`إلغاء ترحيل ${removed.length} فاتورة من ${source}؟`)) cancelStageAInvoices(removed);
+                    }} className="rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100">
+                      إلغاء ترحيل {source} ({count})
+                    </button>;
+                  })}
+                  <button type="button" onClick={() => {
+                    if (window.confirm(`إلغاء ترحيل كل ${stageAInvoices.length} فاتورة مرحّلة؟`)) cancelStageAInvoices(stageAInvoices);
+                  }} className="rounded-lg border border-red-300 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-800 hover:bg-red-100">
+                    إلغاء ترحيل الكل ({stageAInvoices.length})
+                  </button>
+                </div>
+              )}
 
               {tab === "saved" && (
                 <>
@@ -10818,6 +11415,15 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
               {tab === "pending" && (
                 <div className="flex gap-4">
                 <div className="flex-1 min-w-0 overflow-hidden">
+                  {pendingRows.some((row: any) => row.aiSuggested) && (
+                    <div className="flex items-center gap-2 border-b border-violet-200 bg-violet-50 px-4 py-2.5 text-xs text-violet-900">
+                      <Sparkles className="h-4 w-4 shrink-0" />
+                      <span>
+                        اقتراحات AI بانتظار مراجعتك: {pendingRows.filter((row: any) => row.aiSuggested).length}.
+                        لم تُحفظ تلقائياً؛ افتح التفاصيل ثم احفظ أو ارفض كل اقتراح.
+                      </span>
+                    </div>
+                  )}
                   {pendingRows.length > 0 && (
                     <div className="flex items-center gap-3 px-4 py-2.5 bg-indigo-50/60 border-b border-indigo-100 flex-wrap">
                       <span className="text-xs text-indigo-800">إعادة المطابقة بتفحص المنتظرة، تفك ربط الضعيفة وتعيد فرزها</span>
@@ -10905,7 +11511,9 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
                         const isDropTarget = dropTargetKey === key;
                         const isKeyboardFocused = i === keyboardPendingIndex;
                         const typeColor = r.cashier.type === "مدفوع" ? "text-red-600" : "text-green-600";
-                        const matchTypeLabel = r.matchType === "phone"
+                        const matchTypeLabel = r.aiSuggested
+                                              ? "اقتراح AI"
+                                              : r.matchType === "phone"
                                               ? "لاحقة جوال بي"
                                               : r.matchType === "firstSecond" ? "👤 الأول+الثاني" :
                                               r.matchType === "fourthName" ? "👤 الرابع" :
@@ -10983,7 +11591,11 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
                               </td>
                               <td className="px-3 py-2.5">
                                 <div className="flex flex-col gap-1">
-                                  {r.isBundled ? (
+                                  {r.aiSuggested ? (
+                                    <span className="flex w-fit items-center gap-1 rounded border border-violet-200 bg-violet-50 px-1.5 py-0.5 text-xs text-violet-800">
+                                      <Sparkles className="h-3 w-3" />AI · بانتظار تأكيدك
+                                    </span>
+                                  ) : r.isBundled ? (
                                     <span className="text-blue-600 bg-blue-50 px-1.5 py-0.5 rounded text-xs border border-blue-200">تجميع</span>
                                   ) : (r.amountDiff ?? 0) > 0.01 ? (
                                     <span className="flex w-fit items-center gap-0.5 rounded border border-[#800020]/25 bg-[#800020]/10 px-1.5 py-0.5 text-xs text-[#800020]">
@@ -11064,7 +11676,7 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
                                       const saved = handleSaveMatch(
                                         r.cashier,
                                         r.bank,
-                                        pendingLinkReason.trim() || undefined,
+                                        pendingLinkReason.trim() || (r.aiSuggested ? r.matchReason : undefined),
                                         { correctionType: pendingActionType || undefined }
                                       );
                                       if (saved) {
@@ -11529,11 +12141,13 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
                   </p>
                   <div className="flex flex-wrap items-center gap-2 border-b bg-white px-4 py-3">
                     <select value={nonReconBankTypeFilter} onChange={event => {
-                      setNonReconBankTypeFilter(event.target.value);
+                      setNonReconBankTypeFilter(event.target.value as typeof nonReconBankTypeFilter);
                       setSelectedNonReconBankKeys(new Set());
                     }} className="rounded-lg border bg-white px-3 py-2 text-xs">
                       <option value="all">كل التصنيفات</option>
                       <option value="merchant">مشتريات عمولة تجار</option>
+                      <option value="pos">عمليات نقاط البيع والعمولات</option>
+                      <option value="palpay">عمولات بال بي</option>
                       <option value="other">باقي الحركات المستبعدة</option>
                     </select>
                     <button type="button" onClick={() => setSelectedNonReconBankKeys(new Set(visibleFilteredNonReconciliationBankRows.map(({ bank }) => transactionKey(bank))))}
@@ -11562,14 +12176,12 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
                       </button>
                     </>}
                   </div>
-                  {nonReconBankTypeFilter === "merchant" && (
-                    <div className="grid gap-3 border-b bg-amber-50/60 px-4 py-3 text-xs sm:grid-cols-4">
-                      <div><span className="text-amber-800">عدد الحركات الظاهرة</span><strong className="mr-2 font-mono">{visibleMerchantRows.length.toLocaleString("ar")}</strong></div>
-                      <div><span className="text-amber-800">إجمالي مشتريات عمولة التجار</span><strong className="mr-2 font-mono">{fmtNum(visibleMerchantTotals.amount)} ₪</strong></div>
-                      <div><span className="text-amber-800">إجمالي المدين</span><strong className="mr-2 font-mono">{fmtNum(visibleMerchantTotals.debit)} ₪</strong></div>
-                      <div><span className="text-amber-800">إجمالي الدائن</span><strong className="mr-2 font-mono">{fmtNum(visibleMerchantTotals.credit)} ₪</strong></div>
-                    </div>
-                  )}
+                  <div className="grid gap-3 border-b bg-amber-50/60 px-4 py-3 text-xs sm:grid-cols-4">
+                    <div><span className="text-amber-800">عدد {nonReconBankTypeLabel}</span><strong className="mr-2 font-mono">{visibleFilteredNonReconciliationBankRows.length.toLocaleString("ar")}</strong></div>
+                    <div><span className="text-amber-800">الإجمالي</span><strong className="mr-2 font-mono">{fmtNum(visibleNonReconBankTotals.amount)} ₪</strong></div>
+                    <div><span className="text-amber-800">إجمالي المدين</span><strong className="mr-2 font-mono">{fmtNum(visibleNonReconBankTotals.debit)} ₪</strong></div>
+                    <div><span className="text-amber-800">إجمالي الدائن</span><strong className="mr-2 font-mono">{fmtNum(visibleNonReconBankTotals.credit)} ₪</strong></div>
+                  </div>
                   <table className="w-full text-sm">
                     <thead><tr className="bg-muted text-xs">
                       <th className="px-3 py-2.5 text-right">تحديد</th>
@@ -11606,6 +12218,88 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
                     </tbody>
                   </table>
                 </div>
+              )}
+
+              {(tab === "uCashier" || tab === "uBank") && (
+                <section className="m-4 space-y-3 rounded-xl border border-violet-200 bg-violet-50/60 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <h3 className="flex items-center gap-2 text-sm font-bold text-violet-950">
+                        <Sparkles className="h-4 w-4" /> مساعد AI للمطابقة
+                      </h3>
+                      <p className="mt-1 text-xs leading-5 text-violet-900/80">
+                        عند طلب الاقتراحات، تُرسل إلى Gemini بيانات مختصرة من المرشحين القريبين بالمبلغ والنوع، بعد اجتياز فحص محلي للاسم أو الهاتف أو المرجع (حتى 40 زوجاً). الدرجة تقديرية وليست نسبة دقة، ولا تُحفظ المطابقة إلا بقبولك.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      aria-pressed={aiMatchEnabled}
+                      onClick={toggleAiMatch}
+                      className={`shrink-0 rounded-lg border px-3 py-2 text-xs font-bold transition-colors ${aiMatchEnabled ? "border-red-300 bg-white text-red-700 hover:bg-red-50" : "border-violet-300 bg-violet-700 text-white hover:bg-violet-800"}`}
+                    >
+                      {aiMatchEnabled ? "إيقاف AI" : "تفعيل AI"}
+                    </button>
+                  </div>
+                  {aiMatchEnabled && (
+                    <>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={aiMatchLoading || !aiMatchCandidatePairs.length}
+                          onClick={() => void requestAiMatchSuggestions()}
+                          className="inline-flex items-center gap-2 rounded-lg bg-violet-700 px-3 py-2 text-xs font-semibold text-white hover:bg-violet-800 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          <Sparkles className={`h-3.5 w-3.5 ${aiMatchLoading ? "animate-pulse" : ""}`} />
+                          {aiMatchLoading ? "جاري اقتراح المطابقات..." : "اقترح مطابقات"}
+                        </button>
+                        <span className="text-[11px] text-violet-900/70">
+                          مرشحون مؤهلون محلياً: {aiMatchCandidatePairs.length}
+                        </span>
+                      </div>
+                      {aiMatchError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs text-red-800">{aiMatchError}</p>}
+                      {aiMatchNotice && <p role="status" className="rounded-lg border border-violet-200 bg-white/80 p-2.5 text-xs text-violet-900">{aiMatchNotice}</p>}
+                      {aiMatchSuggestions.length > 0 && (
+                        <div className="space-y-2">
+                          {aiMatchSuggestions.map(suggestion => {
+                            const cashier = uCashierRows
+                              .map((row: any) => row.cashier as CashierRow)
+                              .find((row: CashierRow) => transactionKey(row) === suggestion.cashierKey);
+                            const bank = unmatchedBankForSuggestions.find(row => transactionKey(row) === suggestion.bankKey);
+                            if (!cashier || !bank) return null;
+                            return (
+                              <article key={`${suggestion.cashierKey}:${suggestion.bankKey}`} className="flex flex-wrap items-center gap-3 rounded-lg border border-violet-200 bg-white p-3">
+                                <div className="min-w-0 flex-1 text-xs">
+                                  <div className="font-semibold text-slate-900">{cashier.name || cashier.rawName} ↔ {bank.description}</div>
+                                  <div className="mt-1 text-slate-600">
+                                    {fmtNum(cashier.matchAmount)} ₪ · {cashier.date || "بلا تاريخ"} ↔ {fmtNum(bank.rawAmount)} ₪ · {bank.date || "بلا تاريخ"}
+                                  </div>
+                                  <div className="mt-1 text-violet-800">درجة تقديرية: {suggestion.confidence}% · {suggestion.reason}</div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => handleAcceptAiMatch(cashier, bank, suggestion)}
+                                  className="rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800"
+                                >
+                                  <Check className="ml-1 inline h-3.5 w-3.5" /> قبول المطابقة
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    handleRejectAiMatch(cashier, bank);
+                                  }}
+                                  className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700 hover:bg-red-100"
+                                >
+                                  رفض الاقتراح
+                                </button>
+                              </article>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
+                  )}
+                  {!aiMatchEnabled && <p className="text-[11px] text-violet-900/70">المساعد متوقف حالياً، ولا تُرسل بيانات المطابقة إلى AI.</p>}
+                </section>
               )}
 
               {tab === "uCashier" && (
@@ -11830,6 +12524,100 @@ export default function App({ initialPage = "recon2", username = "", onSafeActiv
           </div>
         )}
       </div>
+      {updatePreview && <div className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/60 p-3" role="dialog" aria-modal="true" aria-label="ملخص تحديث الكشف">
+        <section className="flex max-h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border bg-white text-slate-900 shadow-2xl">
+          <header className="flex items-start justify-between gap-3 border-b p-4">
+            <div>
+              <h2 className="text-lg font-black">ملخص تحديث {updatePreview.sourceName}</h2>
+              <p className="mt-1 text-xs text-slate-600">{updatePreview.kind === "invoice" ? "الفواتير" : "الحوالات"} الجديدة: {updatePreview.newRows.length} · القديمة الموجودة: {updatePreview.oldRows.length}</p>
+            </div>
+            <button type="button" onClick={() => setUpdatePreview(null)} aria-label="إغلاق ملخص التحديث" className="rounded-lg p-2 hover:bg-slate-100"><X className="h-5 w-5" /></button>
+          </header>
+          <nav className="flex flex-wrap gap-2 border-b bg-slate-50 p-3">
+            {([
+              ["new", `${updatePreview.kind === "invoice" ? "الفواتير" : "الحوالات"} الجديدة (${updatePreview.newRows.length})`],
+              ["old", `${updatePreview.kind === "invoice" ? "الفواتير" : "الحوالات"} القديمة (${updatePreview.oldRows.length})`],
+              ["matches", `المطابقة (${updatePreview.matchResults?.filter(result => result.type === "saved").length ?? "…"}/${updatePreview.matchResults?.length ?? "…" })`],
+            ] as const).map(([tab, label]) => <button key={tab} type="button" onClick={() => setUpdatePreviewTab(tab)} className={`rounded-lg px-3 py-2 text-xs font-semibold ${updatePreviewTab === tab ? "bg-blue-700 text-white" : "border bg-white text-slate-700 hover:bg-blue-50"}`}>{label}</button>)}
+          </nav>
+          {updatePreviewTab === "matches" ? updatePreview.matchResults === null
+            ? <div className="flex min-h-48 items-center justify-center text-sm text-slate-500">جارٍ فحص المطابقات القديمة والجديدة...</div>
+            : <div className="min-h-0 flex-1 overflow-auto p-3">
+              <div className="mb-3 flex flex-wrap gap-2 text-xs">
+                <span className="rounded-full bg-emerald-50 px-3 py-1 text-emerald-800">مطابق مؤكد: {updatePreview.matchResults.filter(result => result.type === "saved").length}</span>
+                <span className="rounded-full bg-amber-50 px-3 py-1 text-amber-800">مرشح غير مؤكد: {updatePreview.matchResults.filter(result => result.type === "pending").length}</span>
+                <span className="rounded-full bg-red-50 px-3 py-1 text-red-800">غير مطابق: {updatePreview.matchResults.filter(result => result.type === "unmatchedCashier" || result.type === "unmatchedBank").length}</span>
+              </div>
+              {!updatePreview.matchResults.length
+                ? <div className="rounded-xl border border-slate-200 p-6 text-center text-sm text-slate-500">لا توجد نتائج مطابقة أو غير مطابقة. تأكد من تحميل الفواتير والحوالات معًا.</div>
+                : <table className="w-full min-w-[900px] text-xs">
+                  <thead className="sticky top-0 bg-slate-100"><tr>{["الفاتورة", "مبلغ الفاتورة", "الحوالة المطابقة", "مبلغ الحوالة", "عمر السجل", "الحالة"].map(label => <th key={label} className="p-2 text-right">{label}</th>)}</tr></thead>
+                  <tbody>{updatePreview.matchResults.map((result, index) => {
+                    let invoiceName = "—";
+                    let invoiceAmount = 0;
+                    let transferName = "—";
+                    let transferAmount = 0;
+                    let invoiceRow: CashierRow | undefined;
+                    let transferRow: BankRow | undefined;
+                    let status = "مصنّف";
+                    if (result.type === "saved" || result.type === "pending") {
+                      invoiceRow = result.cashier;
+                      transferRow = result.bank;
+                      invoiceName = result.cashier.rawName || result.cashier.name;
+                      invoiceAmount = result.cashier.matchAmount;
+                      transferName = result.bank.description;
+                      transferAmount = result.bank.rawAmount;
+                      status = result.type === "saved" ? "مطابق مؤكد" : "مرشح للمطابقة";
+                    } else if (result.type === "unmatchedCashier") {
+                      invoiceRow = result.cashier;
+                      invoiceName = result.cashier.rawName || result.cashier.name;
+                      invoiceAmount = result.cashier.matchAmount;
+                      status = `فاتورة غير مطابقة · ${result.reason}`;
+                    } else if (result.type === "unmatchedBank") {
+                      transferRow = result.bank;
+                      transferName = result.bank.description;
+                      transferAmount = result.bank.rawAmount;
+                      status = `حوالة غير مطابقة · ${result.reason}`;
+                    } else if (result.type === "manualGroup") {
+                      invoiceName = result.group.cashiers.map(row => row.rawName || row.name).join("، ") || "—";
+                      invoiceAmount = result.group.cashiers.reduce((sum, row) => sum + row.matchAmount, 0);
+                      transferName = result.group.banks.map(row => row.description).join("، ") || "—";
+                      transferAmount = result.group.banks.reduce((sum, row) => sum + row.rawAmount, 0);
+                      invoiceRow = result.group.cashiers[0];
+                      transferRow = result.group.banks[0];
+                      status = "مجموعة مطابقة يدوية";
+                    } else {
+                      invoiceRow = result.cashier;
+                      invoiceName = result.cashier.rawName || result.cashier.name;
+                      invoiceAmount = result.cashier.matchAmount;
+                      status = result.type === "visa" ? "مصنّف كفيزا" : result.type === "jawwalPay" ? "مصنّف كجوال بي" : "مصنّف كمحفظة شخصية";
+                    }
+                    const isNew = (!!invoiceRow && updatePreview.newRows.includes(invoiceRow.orig)) ||
+                      (!!transferRow && updatePreview.newRows.includes(transferRow.orig));
+                    return <tr key={`${result.type}-${index}`} className="border-t">
+                      <td className="max-w-72 truncate p-2" title={invoiceName}>{invoiceName}</td>
+                      <td className="p-2 font-mono">{invoiceRow ? fmtNum(invoiceAmount) : "—"}</td>
+                      <td className="max-w-72 truncate p-2" title={transferName}>{transferName}</td>
+                      <td className="p-2 font-mono">{transferRow ? fmtNum(transferAmount) : "—"}</td>
+                      <td className="p-2"><span className={`rounded-full px-2 py-1 ${isNew ? "bg-blue-100 text-blue-800" : "bg-slate-100 text-slate-700"}`}>{isNew ? "جديد" : "قديم"}</span></td>
+                      <td className={`p-2 font-semibold ${status.includes("غير مطابقة") ? "text-red-700" : status === "مطابق مؤكد" ? "text-emerald-700" : "text-slate-700"}`}>{status}</td>
+                    </tr>;
+                  })}</tbody>
+                </table>}
+            </div>
+            : <div className="min-h-0 flex-1 overflow-auto p-3">
+              {(updatePreviewTab === "new" ? updatePreview.newRows : updatePreview.oldRows).length
+                ? <table className="w-full min-w-[700px] text-xs">
+                  <thead className="sticky top-0 bg-slate-100"><tr>{updatePreview.headers.slice(0, 10).map(header => <th key={header} className="p-2 text-right">{header}</th>)}</tr></thead>
+                  <tbody>{(updatePreviewTab === "new" ? updatePreview.newRows : updatePreview.oldRows).map((row, index) => <tr key={index} className="border-t">
+                    {updatePreview.headers.slice(0, 10).map(header => <td key={header} className="max-w-64 truncate p-2" title={String(row[header] ?? "")}>{String(row[header] ?? "—")}</td>)}
+                  </tr>)}</tbody>
+                </table>
+                : <div className="rounded-xl border border-slate-200 p-6 text-center text-sm text-slate-500">لا توجد حركات في هذا التبويب.</div>}
+            </div>}
+          <footer className="flex justify-end border-t p-3"><button type="button" onClick={() => setUpdatePreview(null)} className="rounded-lg bg-slate-800 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-900">إغلاق</button></footer>
+        </section>
+      </div>}
     </div>
   );
 }

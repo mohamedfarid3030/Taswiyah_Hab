@@ -1,9 +1,10 @@
 "use client"
 
 import { useEffect, useMemo, useState, type FormEvent } from "react"
-import { ArrowDownLeft, ArrowUpRight, Banknote, CalendarDays, Check, Pencil, Plus, Search, Trash2, WalletCards, X } from "lucide-react"
+import { ArrowDownLeft, ArrowUpRight, Banknote, CalendarDays, Check, Pencil, Plus, Printer, Search, Trash2, WalletCards, X } from "lucide-react"
 import { centralStorageEnabled, centralStorageGet, centralStorageSet, verifyUserPassword } from "../lib/central-storage"
 import { cashboxStorageKey, loadAccountingDirectory, nextAvailableNumber, saveAccountingData, type AccountType, type AccountingDirectory, type LedgerAccount, type PartyAccount, type PartyKind } from "../lib/accounting"
+import { REPORT_LOGO_PRINT_STYLES, reportLogoMarkup } from "../lib/report-branding"
 import { useGlobalLoading } from "./global-loading"
 
 type CashBox = {
@@ -62,6 +63,16 @@ function localDateValue() {
 
 function formatAmount(value: number) {
   return new Intl.NumberFormat("ar-PS", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value)
+}
+
+function escapePrintText(value: string) {
+  return value.replace(/[&<>"']/g, character => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[character] ?? character)
 }
 
 function boxBalance(box: CashBox, entries: CashEntry[]) {
@@ -283,6 +294,58 @@ export function CashboxFinance({ username }: { username: string }) {
   const selectedCounterparty = counterpartyOptions.find(item => `${item.kind}|${item.id}` === entryCounterparty)
   const editCounterparty = counterpartyOptions.find(item => `${item.kind}|${item.id}` === editEntryCounterparty)
   const newCounterpartyKind = newCounterpartyTarget === "entry" ? entryCounterpartyKind : editEntryCounterpartyKind
+  const printEntryVoucher = (entry: CashEntry) => {
+    const printWindow = window.open("", "_blank", "width=800,height=700")
+    if (!printWindow) {
+      setError("تعذر فتح نافذة الطباعة؛ اسمح بالنوافذ المنبثقة لهذا الموقع ثم أعد المحاولة.")
+      return
+    }
+
+    const isReceipt = entry.debit > 0
+    const box = data.boxes.find(item => item.id === entry.boxId)
+    const amount = isReceipt ? entry.debit : entry.credit
+    const title = isReceipt ? "سند قبض" : "سند صرف"
+    const partyLabel = isReceipt ? "استلمنا من" : "صُرف إلى"
+    const amountLabel = isReceipt ? "المبلغ المقبوض" : "المبلغ المصروف"
+    const reference = escapePrintText(entry.id.slice(-8).toUpperCase())
+    const date = escapePrintText(entry.date)
+    const person = escapePrintText(entry.person)
+    const partyNumber = entry.counterpartyNumber ? ` (${escapePrintText(entry.counterpartyNumber)})` : ""
+    const boxName = escapePrintText(box ? `${box.number} · ${box.name}` : "صندوق محذوف")
+    const note = escapePrintText(entry.note || "—")
+
+    printWindow.document.open()
+    printWindow.document.write(`<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><title>${title}</title><style>
+      ${REPORT_LOGO_PRINT_STYLES}
+      @page{size:A5 portrait;margin:8mm}*{box-sizing:border-box}body{margin:0;color:#172033;font-family:Arial,sans-serif;font-size:12px;line-height:1.6}.voucher{min-height:194mm;padding:2mm}.brand{border-bottom:2px solid #475569;padding-bottom:10px}.brand-top{display:flex;align-items:center;justify-content:space-between;gap:12px}.brand h1{margin:0;font-size:18px}.brand p{margin:2px 0 0;color:#475569;font-size:11px}.doc-type{min-width:34mm;border:2px solid ${isReceipt ? "#047857" : "#be123c"};border-radius:8px;padding:5px 12px;color:${isReceipt ? "#047857" : "#be123c"};font-size:19px;font-weight:bold;text-align:center}.doc-meta{display:flex;justify-content:space-between;gap:8px;margin-top:8px;font-size:10px}.section{margin-top:14px}.line{display:flex;align-items:center;gap:8px;border:1px solid #94a3b8;border-radius:5px;padding:8px 10px}.label{color:#475569;font-size:10px}.party{min-height:17mm}.amount{margin-top:12px;border:2px solid #64748b;border-radius:7px;padding:10px;text-align:center}.amount strong{display:block;margin-top:2px;font-size:21px}.words{margin-top:10px;border-bottom:1px dotted #64748b;min-height:10mm}.note{min-height:17mm;white-space:pre-wrap}.signatures{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:27mm;text-align:center;font-size:10px}.signature{border-top:1px solid #64748b;padding-top:5px}.copy{margin-top:12px;color:#64748b;text-align:left;font-size:9px}@media print{body{print-color-adjust:exact;-webkit-print-color-adjust:exact}}
+      </style></head><body>${reportLogoMarkup()}<main class="voucher">
+      <header class="brand"><div class="brand-top"><div><h1>سوبر ماركت بيت الجملة</h1><p>غزة - دير البلح - شارع أبو عريف</p></div><div class="doc-type">${title}</div></div>
+      <div class="doc-meta"><span>مرجع الحركة: ${reference}</span><span>التاريخ: ${date}</span><span>الصندوق: ${boxName}</span></div></header>
+      <section class="section"><div class="line party"><span class="label">${partyLabel}:</span><strong>${person}${partyNumber}</strong></div>
+      <div class="amount"><span>${amountLabel}</span><strong>${formatAmount(amount)} ₪</strong></div>
+      <div class="words"><span class="label">المبلغ كتابةً:</span></div>
+      <div class="line" style="margin-top:10px"><span class="label">طريقة الدفع / المرجع:</span><span>____________________________</span></div>
+      <div class="line note" style="margin-top:10px"><span class="label">وذلك عن:</span><span>${note}</span></div></section>
+      <section class="signatures"><div class="signature">${isReceipt ? "المستلم" : "مستلم المبلغ"}</div><div class="signature">أمين الصندوق</div><div class="signature">المحاسب / المعتمد</div></section>
+      <div class="copy">الأصل / نسخة</div></main></body></html>`)
+    printWindow.document.close()
+
+    let printStarted = false
+    const startPrint = () => {
+      if (printStarted || printWindow.closed) return
+      printStarted = true
+      printWindow.focus()
+      printWindow.print()
+      printWindow.addEventListener("afterprint", () => printWindow.close(), { once: true })
+    }
+    const logo = printWindow.document.querySelector<HTMLImageElement>(".report-print-logo img")
+    if (logo && !logo.complete) {
+      logo.addEventListener("load", startPrint, { once: true })
+      logo.addEventListener("error", startPrint, { once: true })
+    } else {
+      startPrint()
+    }
+  }
   const matchingBoxes = data.boxes.filter(box => {
     const query = boxSearch.trim().toLocaleLowerCase("ar")
     return !query || box.number.toLocaleLowerCase("ar").includes(query) || box.name.toLocaleLowerCase("ar").includes(query)
@@ -725,6 +788,11 @@ export function CashboxFinance({ username }: { username: string }) {
                     <td className="max-w-xs px-4 py-3 text-xs text-slate-500">{entry.note || "—"}</td>
                     <td className="whitespace-nowrap px-4 py-3">
                       <div className="flex items-center gap-1">
+                        <button type="button" onClick={() => printEntryVoucher(entry)}
+                          aria-label={`طباعة سند ${entry.debit > 0 ? "قبض" : "صرف"} ${entry.person}`} title="طباعة السند"
+                          className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100">
+                          <Printer className="h-3.5 w-3.5" />طباعة
+                        </button>
                         {entry.movementId ? (
                           <span title="هذه الحركة جزء من قيد محاسبي؛ تعديلها من الصندوق غير متاح حتى لا يختل توازن القيد." className="rounded-lg bg-cyan-50 px-2 py-1 text-[10px] font-semibold text-cyan-800">قيد محاسبي مرتبط</span>
                         ) : <>
