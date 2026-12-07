@@ -1,4 +1,4 @@
-export const centralStorageEnabled = import.meta.env.VITE_CENTRAL_STORAGE === "true"
+export const centralStorageEnabled = import.meta.env.PROD || import.meta.env.VITE_CENTRAL_STORAGE === "true"
 
 type ApiError = { error?: string }
 export type CentralUser = { username: string; role: "admin" | "user" }
